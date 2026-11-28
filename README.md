@@ -12,7 +12,8 @@ A voice-chop arpeggiator made for DAFA NATION. Each chop is a glossy ball colour
 4. **Effects pad** (turn it on in the Space tab): a second pad on the bottom third. Up and down changes speed and pitch, left is stutter and right plays full chops. It stays where you leave it; tap the middle dot to reset.
 5. **Synth tab:** a synth doubles every chop's note (Glass, Saw or Sub).
 6. **Saves tab:** save the current voice with all its settings, then **Load** it later, or use **Settings** to copy just the knobs onto a new voice. "Turn all effects off" goes back to the raw voice.
-7. **Red button:** records your jam to share.
+7. **Squash** (Space tab): a compressor that makes quiet chops louder and the whole thing punchier. A limiter keeps it from clipping.
+8. **Red button:** records your jam to share.
 
 Effects (Tone, Snap, Synth, Echo, Reverb) start off.
 

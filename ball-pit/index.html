@@ -225,6 +225,8 @@ input[type=range]::-moz-range-thumb{width:22px;height:22px;border-radius:50%;bac
     <div class="note" style="margin-top:8px">Up and down changes speed and pitch. Left is stutter, right plays full chops. It stays where you leave it; tap the middle dot to reset.</div>
     <label class="sl"><span>Echo <b data-v="echo"></b></span><input type="range" data-k="echo" min="0" max="1" step="0.01"></label>
     <label class="sl"><span>Reverb <b data-v="verb"></b></span><input type="range" data-k="verb" min="0" max="1" step="0.01"></label>
+    <label class="sl"><span>Squash <b data-v="squash"></b></span><input type="range" data-k="squash" min="0" max="1" step="0.01">
+      <div class="ends"><i>natural</i><i>loud + punchy</i></div></label>
     <label class="sl"><span>Volume <b data-v="vol"></b></span><input type="range" data-k="vol" min="0" max="1" step="0.01"></label>
     <div class="note">The red button at the bottom of the rail records your jam so you can share it.<br>No sound? Check the volume and that the phone isn't on silent.</div>
   </div>
@@ -273,13 +275,14 @@ function shade(hex, k) { // k<0 darker, k>0 lighter
 
 /* ---------------- settings ---------------- */
 const DEF = {sens:.55, maxLen:.25, bpm:92, div:4, pattern:'up', notes:4, gate:.6, hold:false,
-  tone:0, snap:false, key:9, scale:'minPent', mix:0, wave:'glass', oct:0, cutoff:.55, echo:0, verb:0, vol:.85, fxPad:false, fxU:.5, fxV:.5, wildBg:false, sparks:true, look:'play'};
+  tone:0, snap:false, key:9, scale:'minPent', mix:0, wave:'glass', oct:0, cutoff:.55, echo:0, verb:0, vol:.85, squash:0, fxPad:false, fxU:.5, fxV:.5, wildBg:false, sparks:true, look:'play'};
 const S = Object.assign({}, DEF);
 try { Object.assign(S, JSON.parse(localStorage.getItem('sunspot-settings-v2') || '{}')); } catch (e) {}
 S.hold = false;
 const saveSettings = () => { try { localStorage.setItem('sunspot-settings-v2', JSON.stringify(S)); } catch (e) {} };
 
 /* ---------------- audio graph ---------------- */
+let squash, makeup, clipper;
 let ctx, master, comp, analyser, voiceBus, echoSend, verbSend, delay, fb, delayLP, verb, fbins;
 function setSession(t) { try { if (navigator.audioSession) navigator.audioSession.type = t; } catch (e) {} }
 function initAudio() {
@@ -290,7 +293,11 @@ function initAudio() {
   comp.threshold.value = -16; comp.knee.value = 8; comp.ratio.value = 5; comp.attack.value = .003; comp.release.value = .2;
   analyser = ctx.createAnalyser(); analyser.fftSize = 512; analyser.smoothingTimeConstant = .7;
   fbins = new Uint8Array(analyser.frequencyBinCount);
-  master.connect(comp); comp.connect(analyser); analyser.connect(ctx.destination);
+  // squash: compressor -> make-up gain -> soft clipper, then the limiter (comp)
+  squash = ctx.createDynamicsCompressor(); squash.knee.value = 6; squash.attack.value = .002; squash.release.value = .12;
+  makeup = ctx.createGain(); clipper = ctx.createWaveShaper(); clipper.curve = softClipCurve(); clipper.oversample = '2x';
+  master.connect(squash); squash.connect(makeup); makeup.connect(clipper); clipper.connect(comp);
+  comp.connect(analyser); analyser.connect(ctx.destination);
   voiceBus = ctx.createGain(); voiceBus.gain.value = .9; voiceBus.connect(master);
   echoSend = ctx.createGain(); verbSend = ctx.createGain();
   voiceBus.connect(echoSend); voiceBus.connect(verbSend);
@@ -299,6 +306,12 @@ function initAudio() {
   echoSend.connect(delay); delay.connect(delayLP); delayLP.connect(fb); fb.connect(delay); delayLP.connect(master);
   verb = ctx.createConvolver(); verb.buffer = makeIR(2.6); verbSend.connect(verb); verb.connect(master);
   applyFX();
+}
+function softClipCurve() { // clean below 0.6, rounds off smoothly toward 1
+  const n = 2048, c = new Float32Array(n);
+  for (let i = 0; i < n; i++) { const x = i / (n - 1) * 2 - 1, a = Math.abs(x);
+    c[i] = Math.sign(x) * (a < .6 ? a : .6 + .4 * Math.tanh((a - .6) / .4)); }
+  return c;
 }
 function makeIR(sec) {
   const n = Math.floor(ctx.sampleRate * sec), b = ctx.createBuffer(2, n, ctx.sampleRate);
@@ -316,6 +329,13 @@ function applyFX() {
   echoSend.gain.setTargetAtTime(S.echo * .7, t, .05);
   verbSend.gain.setTargetAtTime(S.verb * .9, t, .05);
   master.gain.setTargetAtTime(S.vol * 1.1, t, .05);
+  const q = S.squash;
+  squash.threshold.setTargetAtTime(-q * 40, t, .05);
+  squash.ratio.setTargetAtTime(1 + q * 11, t, .05);
+  makeup.gain.setTargetAtTime(Math.pow(10, q * 22 / 20), t, .05);   // up to +22 dB of make-up gain
+  comp.threshold.setTargetAtTime(-16 + q * 13, t, .05);              // limiter tightens as squash goes up
+  comp.ratio.setTargetAtTime(5 + q * 15, t, .05);
+  comp.attack.setTargetAtTime(.003 - q * .002, t, .05);
 }
 let unlocked = false;
 function unlock() {
@@ -772,7 +792,7 @@ async function renderSaves() {
   }
 }
 function resetEffects() {
-  ['tone', 'snap', 'mix', 'echo', 'verb', 'fxU', 'fxV'].forEach(k => S[k] = DEF[k]);
+  ['tone', 'snap', 'mix', 'echo', 'verb', 'squash', 'fxU', 'fxV'].forEach(k => S[k] = DEF[k]);
   syncUI(); applyFX(); assignNotes(); updateSet(); saveSettings();
   toast('Effects off: raw voice');
 }
@@ -826,7 +846,7 @@ $('#panelX').onclick = () => { if (tab) openTab(tab); };
 const FMT = {
   sens: v => Math.round(v * 100) + '%', maxLen: v => Math.round(v * 1000) + 'ms', bpm: v => v + ' bpm', notes: v => v,
   gate: v => Math.round(v * 100) + '%', tone: v => Math.round(v * 100) + '%', mix: v => Math.round(v * 100) + '%',
-  cutoff: v => Math.round(v * 100) + '%', echo: v => Math.round(v * 100) + '%', verb: v => Math.round(v * 100) + '%', vol: v => Math.round(v * 100) + '%'
+  cutoff: v => Math.round(v * 100) + '%', squash: v => Math.round(v * 100) + '%', echo: v => Math.round(v * 100) + '%', verb: v => Math.round(v * 100) + '%', vol: v => Math.round(v * 100) + '%'
 };
 function applyLook() {
   document.body.classList.toggle('sun', S.look === 'sun');
@@ -846,7 +866,7 @@ function onSet(k) {
   if (k === 'key' || k === 'scale' || k === 'snap') { assignNotes(); updateSet(); }
   if (k === 'pattern' || k === 'notes') updateSet();
   if (k === 'hold' && !S.hold) { latch = []; updateSet(); }
-  if (['echo', 'verb', 'bpm', 'vol'].includes(k)) applyFX();
+  if (['echo', 'verb', 'bpm', 'vol', 'squash'].includes(k)) applyFX();
   if (k === 'fxPad') { resize(); updateSet(); }
   if (k === 'look') applyLook();
   saveSettings();
@@ -1221,7 +1241,7 @@ syncUI(); resize(); applyLook(); requestAnimationFrame(draw);
   if (saved && saved.data && saved.data.length) { setSample(saved.data instanceof Float32Array ? saved.data : Float32Array.from(saved.data), saved.sr, false, false); updateRecUI(); }
   else openTab('rec');
 })();
-window.__sun = {get voiceBus() { return voiceBus; },S, get dots() { return dots; }, get set() { return set; }, get ctx() { return ctx; }, demoVoice, touches, updateSet, playDot, tick, analyze};
+window.__sun = {get comp() { return comp; }, applyFX: () => applyFX(), get voiceBus() { return voiceBus; },S, get dots() { return dots; }, get set() { return set; }, get ctx() { return ctx; }, demoVoice, touches, updateSet, playDot, tick, analyze};
 </script>
 </body>
 </html>
