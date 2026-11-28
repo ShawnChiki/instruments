@@ -2,7 +2,7 @@
 
 Phone-first web instruments hosted on GitHub Pages (https://shawnchiki.github.io/instruments/).
 
-- Each instrument is one self-contained `index.html` in its own folder (`sunspot/`, `substellar/`, ...).
+- Each instrument is one self-contained `index.html` in its own folder (`ball-pit/`, `substellar/`, ...).
 - **No accidental zoom, ever.** Every instrument page (and the launcher) must use the full viewport meta
   (`initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover`) and include the
   `NO-ZOOM GUARD` block right after `<title>`. Copy it from `substellar/index.html`. It blocks iOS pinch and

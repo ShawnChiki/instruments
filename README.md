@@ -2,11 +2,11 @@
 
 Phone-first web instruments. Open them on an iPhone from GitHub Pages: https://shawnchiki.github.io/instruments/
 
-## Sunspot (`sunspot/`)
+## Ball Pit (`ball-pit/`, formerly Sunspot)
 
-A voice-chop arpeggiator made for DAFA NATION, styled after their black sun imagery.
+A voice-chop arpeggiator made for DAFA NATION. Each chop is a glossy ball coloured by its note, on a playground rubber floor. The old black sun look is still in the Space tab. The old `sunspot/` link redirects here.
 
-1. **Voice tab:** record up to 30 seconds of talking, singing or rapping, or upload your own audio (or a video's sound). The recording is cut at every transient, and each chop becomes a dot. Left to right is time and low to high is pitch. Filled suns have a clear pitch; rings are breaths, hits and S sounds.
+1. **Voice tab:** record up to 30 seconds of talking, singing or rapping, or upload your own audio (or a video's sound). The recording is cut at every transient, and each chop becomes a dot. Left to right is time and low to high is pitch. Each ball's colour is its note; balls with a white ring are breaths, hits and S sounds.
 2. **Hold a finger near the dots** and the arpeggiator cycles through the nearest ones. Two fingers play two clusters. Hold keeps it going after you let go.
 3. **Tone tab:** the Tone dial fades from raw voice to resonators ringing at each chop's note. Snap retunes the chops to a key, and "Find key from voice" picks the key for you.
 4. **Effects pad** (turn it on in the Space tab): a second pad on the bottom third. Up and down changes speed and pitch, left is stutter and right plays full chops. It stays where you leave it; tap the middle dot to reset.
