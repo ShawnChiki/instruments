@@ -77,7 +77,7 @@ const AF2 = '-apple-system, "SF Pro Display", "Helvetica Neue", Helvetica, Arial
 /* ================= settings ================= */
 const DEF = {sens:.55, maxLen:.25, bpm:92, div:4, pattern:'up', notes:4, gate:.6, tone:0, snap:false, key:9, scale:'minPent',
   mix:0, wave:'glass', oct:0, cutoff:.55, echo:0, verb:0, vol:.85, twist:false, labels:true, layout:'pitch',
-  reach:.05, blend:true, handMode:'pinch', fcycle:1, fTogether:false, fTiming:'fill', tips:false, menuShape:'wide', erase:false, lock:true, jamShow:true, jamTempo:true, pathTiming:'grid', echoSync:'1/8d', echoMs:300, echoFb:.4, echoTone:.5, ping:false, hold:false, pathDir:'fwd', pathMute:false, tab:'voice', menu:true};
+  reach:.05, blend:true, handMode:'pinch', fcycle:1, fTogether:false, fTiming:'fill', tips:false, menuShape:'wide', erase:false, lock:true, jamShow:true, jamTempo:true, jamHear:true, jamVol:.9, calFloor:true, pathTiming:'grid', echoSync:'1/8d', echoMs:300, echoFb:.4, echoTone:.5, ping:false, hold:false, pathDir:'fwd', pathMute:false, tab:'voice', menu:true};
 const S = Object.assign({}, DEF);
 try { Object.assign(S, JSON.parse(localStorage.getItem('sunspot-xr-settings') || '{}')); } catch (e) {}
 if (S.modeVer === 2) { S.lock = true; S.modeVer = 3; }
@@ -450,7 +450,7 @@ function synthNote(f, t, len, lvl, dest) {
 
 /* ================= tempo: tap, or click with your mouth into the mic ================= */
 const taps = [];
-function setBpm(b) { S.bpm = clamp(Math.round(b), 40, 220); applyFX(); saveSettings(); panelDirty = true; if (typeof shareTempo === 'function') shareTempo(); }
+function setBpm(b, fromNet) { S.bpm = clamp(Math.round(b), 40, 220); applyFX(); saveSettings(); panelDirty = true; if (!fromNet && typeof shareTempo === 'function') shareTempo(); }
 function tapTempo() {
   const now = performance.now(); if (taps.length && now - taps[taps.length - 1] > 2000) taps.length = 0;
   taps.push(now); if (taps.length > 8) taps.shift(); tickSound(1300);
@@ -740,7 +740,7 @@ function allPlayers() {
   return out;
 }
 let paused = false;
-function setPaused(v) { paused = v; panelDirty = true; if (v) for (const p of allPlayers()) { p.nextT = 0; p.loopT = 0; } tickSound(v ? 600 : 1200); }
+function setPaused(v, fromNet) { paused = v; panelDirty = true; if (v) for (const p of allPlayers()) { p.nextT = 0; p.loopT = 0; } tickSound(v ? 600 : 1200); if (!fromNet && NET.on && NET.followTempo) netSend({t: 'transport', paused: v}); }
 function tick() {
   if (!ctx || ctx.state !== 'running' || !dots.length || paused) return;
   const now = ctx.currentTime, stepDur = 60 / S.bpm / S.div;
@@ -750,7 +750,7 @@ function tick() {
     const has = p.kind === 'path' ? p.active && p.seq && p.seq.length : p.active && p.set.length;
     if (!has) { p.nextT = 0; continue; }
     if (!p.nextT || p.nextT < now - .05) {
-      if (p.kind === 'path') { p.nextT = Math.ceil((now + .015) / stepDur) * stepDur; p.fresh = false; }
+      if (p.kind === 'path') { p.nextT = gridCeil(now + .015, stepDur); p.fresh = false; }
       else { p.nextT = now + .012; p.fresh = true; }
     }
     let guard = 0;
@@ -761,7 +761,7 @@ function tick() {
       if (st && st.ghost) { const b = playBlend(st.pos, p.nextT, stepDur, p.speed, panAt(st.pos), vg); if (b) flashes.push({b, pos: st.pos, t: p.nextT, p, k: st.k}); }
       else if (st && st.d) { playDot(st.d, p.nextT, stepDur, p.speed, panFor(st.d), vg); flashes.push({d: st.d, t: p.nextT, p, k: st.k}); }
       p.idx++;
-      if (p.fresh) { p.fresh = false; p.nextT = Math.ceil((p.nextT + stepDur * .5) / stepDur) * stepDur; } else p.nextT += stepDur;
+      if (p.fresh) { p.fresh = false; p.nextT = gridCeil(p.nextT + stepDur * .5, stepDur); } else p.nextT += stepDur;
     }
   }
 }
@@ -783,7 +783,7 @@ function tickDrawn(p, now, stepDur) {
   const P = p.path; if (!p.active || !P.seq.length) { p.loopT = 0; return; }
   const grid = S.pathTiming === 'grid', per = grid ? gridLoop(P) : (S.pathDir === 'bounce' ? 2 : 1) * P.T + .06, ev = drawnEvents(P);
   if (!ev.length) return;
-  if (!p.loopT || p.loopT + per < now) { p.loopT = grid ? Math.ceil((now + .03) / per) * per : now + .03; p.idx = 0; }
+  if (!p.loopT || p.loopT + per < now) { p.loopT = grid ? gridCeil(now + .03, per) : now + .03; p.idx = 0; }
   let guard = 0;
   while (guard++ < 64) {
     if (p.idx >= ev.length) { p.loopT += per; p.idx = 0; }
@@ -805,17 +805,17 @@ function tickFingers(p, now) {
   if (!p.active || !p.n) { p.nextT = 0; return; }
   const steady = S.fTiming === 'steady', step = 60 / S.bpm / S.div, cyc = steady ? step * p.n : 60 / S.bpm * S.fcycle;
   if (!p.nextT || p.nextT < now - .05) { const t0 = now + .015;
-    if (steady) { p.nextT = Math.ceil(t0 / step) * step; p.k = 0; }
-    else { let c = Math.floor(t0 / cyc), k = Math.ceil((t0 - c * cyc) / (cyc / p.n) - 1e-6); if (k >= p.n) { c++; k = 0; } p.c = c; p.k = k; p.nextT = c * cyc + k * cyc / p.n; } }
+    if (steady) { p.nextT = gridCeil(t0, step); p.k = 0; }
+    else { const o = gOff(), g0 = t0 + o; let c = Math.floor(g0 / cyc), k = Math.ceil((g0 - c * cyc) / (cyc / p.n) - 1e-6); if (k >= p.n) { c++; k = 0; } p.c = c; p.k = k; p.nextT = c * cyc + k * cyc / p.n - o; } }
   let guard = 0;
   while (p.nextT < now + .12 && guard++ < 24) {
-    if (p.k >= p.n) { p.k = 0; if (!steady) { p.c++; p.nextT = p.c * cyc; continue; } }
+    if (p.k >= p.n) { p.k = 0; if (!steady) { p.c++; p.nextT = p.c * cyc - gOff(); continue; } }
     const tip = p.tips[p.k], st = tip && fingerStep(tip), stepDur = steady ? step : cyc / p.n, own = p.own && p.own[p.k];
     if (st && st.ghost) { const b = playBlend(st.pos, p.nextT, stepDur, 1, panAt(st.pos)); if (b) flashes.push({b, pos: st.pos, t: p.nextT, p, fo: own}); }
     else if (st) { playDot(st.d, p.nextT, stepDur, 1, panFor(st.d)); flashes.push({d: st.d, t: p.nextT, p, fo: own}); }
     p.k++;
     if (steady) { if (p.k >= p.n) p.k = 0; p.nextT += step; }
-    else { if (p.k >= p.n) { p.k = 0; p.c++; } p.nextT = p.c * cyc + p.k * cyc / p.n; }
+    else { if (p.k >= p.n) { p.k = 0; p.c++; } p.nextT = p.c * cyc + p.k * cyc / p.n - gOff(); }
   }
 }
 setInterval(tick, 20);
@@ -1247,12 +1247,20 @@ function drawPanel() {
       y = need(y, 24 + 54 + 60); label('Room calibration', y); y += 24;
       button(X0, y, Math.min(WC, 360), 54, CAL.step >= 0 ? `Pinch point ${CAL.step + 1} of 3…` : CAL.done ? 'Calibrated · redo' : 'Calibrate (3 points)', CAL.step >= 0 || CAL.done, () => calStart(), 17, AP.green); y += 66;
       y = wrap('Everyone pinches the same 3 real spots in the same order, like three corners of a table. Then heads, hands and suns line up in the room.', X0, y, WC, 17, 23, GL.sub) + 12;
+      y = seg(y, 'Match height by', 'calFloor', [[true, 'Floors (recommended)'], [false, 'The 3 points']], AP.green, 15);
+      if (CAL.done) { y = need(y, 24 + 52 + 20); label('Still off? Nudge it', y); const by = y + 24, bw = (Math.min(WC, 480) - 30) / 4;
+        button(X0, by, bw, 46, 'Down 1cm', false, () => calNudge(-.01, 0), 14); button(X0 + bw + 10, by, bw, 46, 'Up 1cm', false, () => calNudge(.01, 0), 14);
+        button(X0 + 2 * (bw + 10), by, bw, 46, '⟲ 1°', false, () => calNudge(0, Math.PI / 180), 15); button(X0 + 3 * (bw + 10), by, bw, 46, '⟳ 1°', false, () => calNudge(0, -Math.PI / 180), 15);
+        y = by + 54; txt(`height ${CAL.dy >= 0 ? '+' : ''}${Math.round(CAL.dy * 100)} cm · turn ${Math.round(CAL.yaw * 180 / Math.PI)}°`, X0, y + 8, 16, GL.sub, 'left', '500'); y += 30; }
       if (NET.on) {
         y = need(y, 70); button(X0, y, Math.min(WC, 300), 52, 'Send my voice to the others', false, () => netShareVoice(), 16, null, !sample); y += 68;
         for (const [id, v] of NET.voices) { y = need(y, 64); const r = NET.remotes.get(id); button(X0, y, Math.min(WC, 300), 50, 'Use the voice they sent', false, () => useVoice(id), 16, r ? '#' + r.col.getHexString() : null); y += 62; }
         for (const [id, v] of NET.inVoice) { y = need(y, 30); txt(`Receiving a voice… ${Math.round(v.got / v.n * 100)}%`, X0, y + 12, 17, GL.sub, 'left', '500'); y += 30; }
         y = seg(y, 'Show the others\u2019 suns', 'jamShow', [[true, 'Show'], [false, 'Hide']], AP.indigo);
-        if (!NET.host) y = seg(y, 'Tempo', 'jamTempo', [[true, 'Follow the host'], [false, 'My own']], AP.indigo, 16);
+        y = seg(y, 'Tempo + play/pause', 'jamTempo', [[true, 'Shared'], [false, 'My own']], AP.indigo, 16);
+        y = seg(y, 'Hear the others live', 'jamHear', [[true, 'On'], [false, 'Off (same room)']], AP.indigo, 15);
+        if (S.jamHear) y = slider(y, 'Their volume', 'jamVol', 0, 1, pct);
+        y = wrap(NET.audio.size ? `Hearing ${NET.audio.size} ${NET.audio.size === 1 ? 'person' : 'people'} live.` : 'Live sound connects a moment after someone joins.', X0, y - 6, WC, 16, 22, GL.sub);
       }
       break; }
     case 'paths': {
@@ -1307,7 +1315,8 @@ function onSet(k) {
   if (k === 'labels') hands.forEach(h => h.hints && (h.hints.grp.visible = S.labels));
   if (k === 'menuShape') rebuildPanel();
   if (k === 'jamShow') NET.showOthers = S.jamShow;
-  if (k === 'jamTempo') NET.followTempo = S.jamTempo;
+  if (k === 'jamTempo') { NET.followTempo = S.jamTempo; if (S.jamTempo) { shareTempo(); netSend({t: 'transport', paused}); } }
+  if (k === 'jamHear' || k === 'jamVol') applyJamAudio();
   saveSettings(); panelDirty = true;
 }
 // desktop panel pointer
@@ -1822,9 +1831,16 @@ addEventListener('keydown', e => { if (e.key === 'p' || e.key === 'P') setHandMo
 /* ================= multiplayer jam (PeerJS) + 3-point room calibration ================= */
 // Everyone pinches the same 3 real spots (say, three corners of a table) in the same order.
 // Those points define a shared frame, so heads, hands and suns line up in the room for everybody.
-const CAL = {pts: [], M: new THREE.Matrix4(), Minv: new THREE.Matrix4(), done: false, step: -1, marks: new THREE.Group()};
+const CAL = {pts: [], base: new THREE.Matrix4(), M: new THREE.Matrix4(), Minv: new THREE.Matrix4(), done: false, step: -1, dy: 0, yaw: 0, marks: new THREE.Group()};
 scene.add(CAL.marks);
 const PCOL = ['#30D5E8', '#FF2D55', '#FFCC00', '#34C759', '#AF52DE', '#FF9500'];
+function calApply() {   // your nudges move your shared frame, so the fix shows up for everyone
+  const T = new THREE.Matrix4().makeTranslation(0, CAL.dy, 0), R = new THREE.Matrix4().makeRotationY(CAL.yaw);
+  CAL.M.copy(T).multiply(CAL.base).multiply(R); CAL.Minv.copy(CAL.M).invert();
+  for (const r of NET.remotes.values()) { r.grp.matrix.copy(CAL.M); r.grp.matrixWorldNeedsUpdate = true; }
+  panelDirty = true;
+}
+function calNudge(dy, dyaw) { CAL.dy += dy; CAL.yaw += dyaw; calApply(); tickSound(1000); }
 function calStart() { CAL.step = 0; CAL.pts = []; CAL.marks.clear(); panelDirty = true; toast('Calibrate: pinch the first of your 3 shared spots', true); }
 function calPoint(w) {
   CAL.pts.push(w.clone());
@@ -1833,14 +1849,22 @@ function calPoint(w) {
   const lab = textSprite(String(CAL.pts.length), '#ffffff', .022, 'rgba(8,12,22,.6)'); lab.position.y = .035; m.add(lab);
   CAL.marks.add(m); tickSound(1400 + CAL.pts.length * 200);
   if (CAL.pts.length < 3) { CAL.step = CAL.pts.length; toast(`Point ${CAL.pts.length} set. Pinch point ${CAL.pts.length + 1}.`, true); panelDirty = true; return; }
-  const [A, B, C] = CAL.pts, x = B.clone().sub(A).normalize(), z = x.clone().cross(C.clone().sub(A)).normalize(), y = z.clone().cross(x).normalize();
-  if (!isFinite(z.x) || z.lengthSq() < .5) { toast('Those points are in a line. Try three spots that make a triangle.', true); calStart(); return; }
-  CAL.M.makeBasis(x, y, z).setPosition(A); CAL.Minv.copy(CAL.M).invert(); CAL.done = true; CAL.step = -1; panelDirty = true;
-  for (const r of NET.remotes.values()) r.grp.matrix.copy(CAL.M);
+  const [A, B, C] = CAL.pts;
+  if (S.calFloor !== false) {   // floors + points: height comes from each headset's own floor, the points only set where and which way
+    const ab = B.clone().sub(A); ab.y = 0; if (ab.lengthSq() < 1e-4) { toast('Points 1 and 2 are too close. Try spots further apart.', true); calStart(); return; }
+    const x = ab.normalize(), y = new V3(0, 1, 0), z = x.clone().cross(y);
+    const o = A.clone().add(B).add(C).multiplyScalar(1 / 3); o.y = 0;
+    CAL.base.makeBasis(x, y, z).setPosition(o);
+  } else {
+    const x = B.clone().sub(A).normalize(), z = x.clone().cross(C.clone().sub(A)).normalize(), y = z.clone().cross(x).normalize();
+    if (!isFinite(z.x) || z.lengthSq() < .5) { toast('Those points are in a line. Try three spots that make a triangle.', true); calStart(); return; }
+    CAL.base.makeBasis(x, y, z).setPosition(A);
+  }
+  CAL.done = true; CAL.step = -1; CAL.dy = 0; CAL.yaw = 0; calApply(); panelDirty = true;
   toast('Room calibrated. Ask everyone else to pinch the same 3 spots in the same order.', true);
 }
 const NET = {on: false, host: false, code: '', peer: null, conns: new Map(), hostConn: null, me: 'solo', remotes: new Map(), lastPose: 0, lastObjs: 0, dotsVer: 0, sentVer: -1,
-  notes: [], inVoice: new Map(), voices: new Map(), entry: '', status: '', nextId: 1, followTempo: S.jamTempo !== false, showOthers: S.jamShow !== false};
+  notes: [], inVoice: new Map(), voices: new Map(), entry: '', status: '', nextId: 1, audio: new Map(), off: 0, pings: [], lastPing: 0, dest: null, followTempo: S.jamTempo !== false, showOthers: S.jamShow !== false};
 function netLoadPeer() { return new Promise((res, rej) => { if (window.Peer) return res(); const sc = document.createElement('script'); sc.src = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js'; sc.onload = res; sc.onerror = () => rej(new Error('could not load the room library')); document.head.appendChild(sc); }); }
 const netPeer = id => window.__peerOpts ? (id ? new Peer(id, window.__peerOpts) : new Peer(window.__peerOpts)) : (id ? new Peer(id) : new Peer());
 const roomId = code => 'sunspotxr-' + code;
@@ -1849,12 +1873,12 @@ async function netHost() {
   try { await netLoadPeer(); } catch (e) { NET.status = 'Could not load the room library'; panelDirty = true; return; }
   const tryCode = (left) => {
     const code = String(1000 + Math.floor(Math.random() * 9000)), peer = netPeer(roomId(code));
-    peer.on('open', () => { NET.peer = peer; NET.on = true; NET.host = true; NET.code = code; NET.me = 'h'; NET.status = ''; NET.sentVer = -1; panelDirty = true; tickSound(1500); });
+    peer.on('open', () => { NET.peer = peer; NET.on = true; NET.host = true; NET.code = code; NET.me = 'h'; NET.off = 0; NET.status = ''; NET.sentVer = -1; panelDirty = true; tickSound(1500); netListenCalls(peer); });
     peer.on('error', e => { if (e.type === 'unavailable-id' && left > 0) { peer.destroy(); tryCode(left - 1); } else { NET.status = 'Room error: ' + e.type; panelDirty = true; } });
     peer.on('connection', c => {
       const id = 'p' + NET.nextId++;
-      c.on('open', () => { NET.conns.set(id, c); c.send({t: 'hello', you: id, bpm: S.bpm}); NET.sentVer = -1; panelDirty = true; toast('Someone joined the jam', true); });
-      c.on('data', m => { if (m && typeof m === 'object') { m.id = id; netMsg(m); hostRelay(m, id); } });
+      c.on('open', () => { NET.conns.set(id, c); c.send({t: 'hello', you: id, bpm: S.bpm, paused, peers: peerList()}); hostRelay({t: 'peers', list: peerList()}, id); NET.sentVer = -1; panelDirty = true; toast('Someone joined the jam', true); });
+      c.on('data', m => { if (!m || typeof m !== 'object') return; if (m.t === 'ping') { c.send({t: 'pong', c: m.c, h: ctx ? ctx.currentTime : 0}); return; } m.id = id; netMsg(m); hostRelay(m, id); });
       c.on('close', () => { NET.conns.delete(id); dropRemote(id); hostRelay({t: 'bye', id}, id); panelDirty = true; });
     });
   };
@@ -1866,12 +1890,13 @@ async function netJoin(code) {
   const peer = netPeer(); let ok = false;
   const to = setTimeout(() => { if (!ok) { NET.status = 'No jam found with code ' + code; peer.destroy(); panelDirty = true; } }, 12000);
   peer.on('open', () => { const c = peer.connect(roomId(code), {reliable: true}); NET.hostConn = c;
-    c.on('open', () => { ok = true; clearTimeout(to); NET.peer = peer; NET.on = true; NET.host = false; NET.code = code; NET.status = ''; NET.sentVer = -1; panelDirty = true; tickSound(1500); });
+    c.on('open', () => { ok = true; clearTimeout(to); NET.peer = peer; NET.on = true; NET.host = false; NET.code = code; NET.status = ''; NET.sentVer = -1; NET.pings = []; panelDirty = true; tickSound(1500); netListenCalls(peer); });
     c.on('data', m => { if (m && typeof m === 'object') netMsg(m); });
     c.on('close', () => { netLeave(); toast('The jam ended', true); }); });
   peer.on('error', e => { NET.status = e.type === 'peer-unavailable' ? 'No jam found with code ' + code : 'Room error: ' + e.type; panelDirty = true; });
 }
 function netLeave() {
+  for (const a of NET.audio.values()) { try { a.el.pause(); a.el.srcObject = null; a.call.close(); } catch (e) {} } NET.audio.clear();
   try { if (NET.peer) NET.peer.destroy(); } catch (e) {}
   NET.on = false; NET.host = false; NET.peer = null; NET.hostConn = null; NET.conns.clear(); NET.code = ''; NET.me = 'solo';
   for (const id of [...NET.remotes.keys()]) dropRemote(id); panelDirty = true;
@@ -1881,13 +1906,38 @@ function netSend(m) {
   if (NET.host) { for (const c of NET.conns.values()) if (c.open) c.send(m); }
   else if (NET.hostConn && NET.hostConn.open) NET.hostConn.send(m);
 }
+// --- hear each other live: every headset streams its own mix to the others (WebRTC audio)
+function liveStream() { unlock(); if (!NET.dest) { NET.dest = ctx.createMediaStreamDestination(); comp.connect(NET.dest); } return NET.dest.stream; }
+function peerList() { const l = [NET.peer.id]; for (const c of NET.conns.values()) l.push(c.peer); return l; }
+function netListenCalls(peer) { peer.on('call', call => { call.answer(liveStream()); hookCall(call); }); }
+function netCallPeers(list) {
+  if (!NET.peer || !list) return; const me = NET.peer.id;
+  for (const pid of list) if (pid !== me && pid > me && !NET.audio.has(pid)) { try { hookCall(NET.peer.call(pid, liveStream())); } catch (e) {} }
+}
+function hookCall(call) {
+  if (!call) return; const pid = call.peer;
+  call.on('stream', st => { let a = NET.audio.get(pid); if (!a) { a = {el: new Audio(), call}; NET.audio.set(pid, a); }
+    a.el.srcObject = st; a.el.autoplay = true; a.el.volume = S.jamVol; a.el.muted = !S.jamHear; a.el.play().catch(() => {}); panelDirty = true; });
+  call.on('close', () => { const a = NET.audio.get(pid); if (a) { a.el.srcObject = null; NET.audio.delete(pid); panelDirty = true; } });
+  call.on('error', () => {});
+  if (!NET.audio.has(pid)) NET.audio.set(pid, {el: new Audio(), call});
+}
+function applyJamAudio() { for (const a of NET.audio.values()) { a.el.volume = S.jamVol; a.el.muted = !S.jamHear; } }
+// --- one clock for everyone, so arpeggios and paths land on the same beats
+function netPong(m) {
+  if (!ctx) return; const now = ctx.currentTime, rtt = now - m.c; if (rtt < 0 || rtt > 2) return;
+  NET.pings.push([rtt, m.h + rtt / 2 - now]); if (NET.pings.length > 9) NET.pings.shift();
+  const best = [...NET.pings].sort((a, b) => a[0] - b[0]).slice(0, 4); NET.off = best.reduce((a, b) => a + b[1], 0) / best.length;
+}
+const gOff = () => (NET.on && NET.followTempo ? NET.off : 0);
+function gridCeil(t, step) { const o = gOff(); return Math.ceil((t + o) / step) * step - o; }
 function hostRelay(m, from) { for (const [id, c] of NET.conns) if (id !== from && c.open) c.send(m); }
 function netNote(d) { if (NET.on) { const j = dots.indexOf(d); if (j >= 0) NET.notes.push(j); } }
 // --- what the others look like here: head ring, hands, their suns
 function remote(id) {
   let r = NET.remotes.get(id); if (r) return r;
   const col = new THREE.Color(PCOL[(NET.remotes.size + 1) % PCOL.length]);
-  const grp = new THREE.Group(); grp.matrixAutoUpdate = false; grp.matrix.copy(CAL.M); scene.add(grp);
+  const grp = new THREE.Group(); grp.matrixAutoUpdate = false; grp.matrix.copy(CAL.M); grp.matrixWorldNeedsUpdate = true; scene.add(grp);
   const head = new THREE.Group();
   head.add(new THREE.Mesh(new THREE.TorusGeometry(.09, .004, 8, 48), new THREE.MeshBasicMaterial({color: col, toneMapped: false})));
   const visor = new THREE.Mesh(new THREE.BoxGeometry(.16, .045, .01), new THREE.MeshBasicMaterial({color: col, transparent: true, opacity: .35, toneMapped: false})); visor.position.z = -.09; head.add(visor);
@@ -1902,9 +1952,12 @@ function remote(id) {
 function dropRemote(id) { const r = NET.remotes.get(id); if (!r) return; r.grp.traverse(o => { if (o.geometry) o.geometry.dispose(); }); r.grp.removeFromParent(); NET.remotes.delete(id); NET.voices.delete(id); panelDirty = true; }
 const _m16 = new THREE.Matrix4();
 function netMsg(m) {
-  if (m.t === 'hello') { NET.me = m.you; if (NET.followTempo && m.bpm) setBpm(m.bpm); return; }
+  if (m.t === 'hello') { NET.me = m.you; if (NET.followTempo && m.bpm) setBpm(m.bpm, true); if (NET.followTempo && m.paused != null && m.paused !== paused) setPaused(m.paused, true); if (m.peers) netCallPeers(m.peers); return; }
+  if (m.t === 'peers') { netCallPeers(m.list); return; }
+  if (m.t === 'pong') { netPong(m); return; }
+  if (m.t === 'transport') { if (NET.followTempo && m.paused !== paused) setPaused(m.paused, true); return; }
   if (m.t === 'bye') { dropRemote(m.id); return; }
-  if (m.t === 'tempo') { if (!NET.host && NET.followTempo) setBpm(m.bpm); return; }
+  if (m.t === 'tempo') { if (NET.followTempo) setBpm(m.bpm, true); return; }
   if (m.id === NET.me) return;
   const r = remote(m.id); r.seen = performance.now();
   if (m.t === 'pose') {
@@ -1914,7 +1967,7 @@ function netMsg(m) {
     const ba = r.bones.geometry.attributes.position; let b = 0;
     for (let hand = 0; hand * 7 < n; hand++) { const o = hand * 7; for (let k = 1; k < 7 && o + k < n; k++) { const w = o * 3, t = (o + k) * 3; ba.setXYZ(b * 2, hp[w], hp[w + 1], hp[w + 2]); ba.setXYZ(b * 2 + 1, hp[t], hp[t + 1], hp[t + 2]); b++; } }
     ba.needsUpdate = true; r.bones.geometry.setDrawRange(0, b * 2);
-    if (m.c) { r.cgrp.matrix.fromArray(m.c); }
+    if (m.c) { r.cgrp.matrix.fromArray(m.c); r.cgrp.matrixWorldNeedsUpdate = true; }
   } else if (m.t === 'dots') {
     if (r.pts) { r.pts.geometry.dispose(); r.pts.removeFromParent(); }
     const n = m.lp.length / 3, g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(Float32Array.from(m.lp), 3));
@@ -1947,6 +2000,7 @@ function toShared(w) { return w.clone().applyMatrix4(CAL.Minv); }
 const r3 = v => [+v.x.toFixed(3), +v.y.toFixed(3), +v.z.toFixed(3)];
 function netTick(now) {
   if (!NET.on) return;
+  if (!NET.host && ctx && now - NET.lastPing > 1500) { NET.lastPing = now; netSend({t: 'ping', c: ctx.currentTime}); }
   // what we send: pose + cloud ~15 times a second, played notes every frame, suns when the layout changes, spheres/paths each second
   if (NET.notes.length) { netSend({t: 'notes', js: NET.notes.splice(0)}); }
   if (now - NET.lastPose > 66) { NET.lastPose = now;
@@ -1969,7 +2023,7 @@ function netTick(now) {
     for (let i = 0; i < r.glow.length; i++) { const g = r.glow[i]; r.glow[i] *= .9; const b = .35 + g * 1.4; ca.setXYZ(i, Math.min(1, r.base[i * 3] * b + g * .3), Math.min(1, r.base[i * 3 + 1] * b + g * .3), Math.min(1, r.base[i * 3 + 2] * b + g * .3)); }
     ca.needsUpdate = true; r.pts.visible = NET.showOthers; r.objs.visible = NET.showOthers; }
 }
-function shareTempo() { if (NET.on && NET.host) netSend({t: 'tempo', bpm: S.bpm}); }
+function shareTempo() { if (NET.on && NET.followTempo) netSend({t: 'tempo', bpm: S.bpm}); }
 
 /* ================= per-frame ================= */
 const beams = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({color: '#ffffff', transparent: true, opacity: .35, depthWrite: false}));
@@ -2084,7 +2138,7 @@ const off = (el, t) => { el.textContent = t; el.disabled = true; el.style.opacit
   else if (!ar && !vr) { off(vrBtn, 'No headset here'); $('#vrOnly').style.display = 'none'; }
   else if (!vr) $('#vrOnly').style.display = 'none';
 })();
-window.__sx = {NET, CAL, netMsg, calStart, calPoint, remote, tapTempo, setPaused, get paused() { return paused; }, trails, mic, camera, onSet, spheres, undo, bringHere, updateTHand: H => updateTHand(H), updateFT: () => updateFingersTogether(), fAll, tHands, panelMesh, updateFloatingMenu: () => updateFloatingMenu(), get panelFloating() { return panelFloating; }, setPF: v => { panelFloating = v; }, setSample, blendOf, playBlend, tick, flashes, S, dots: () => dots, paths, hands, desk, cloud, newPath, finishStroke, computeSeq, demoVoice, drawPanel, pDown, players: allPlayers, get ctx() { return ctx; }, get voiceBus() { return voiceBus; }};
+window.__sx = {calNudge, NET, CAL, netMsg, calStart, calPoint, remote, tapTempo, setPaused, get paused() { return paused; }, trails, mic, camera, onSet, spheres, undo, bringHere, updateTHand: H => updateTHand(H), updateFT: () => updateFingersTogether(), fAll, tHands, panelMesh, updateFloatingMenu: () => updateFloatingMenu(), get panelFloating() { return panelFloating; }, setPF: v => { panelFloating = v; }, setSample, blendOf, playBlend, tick, flashes, S, dots: () => dots, paths, hands, desk, cloud, newPath, finishStroke, computeSeq, demoVoice, drawPanel, pDown, players: allPlayers, get ctx() { return ctx; }, get voiceBus() { return voiceBus; }};
 (async () => {
   try { await Promise.all([document.fonts.load(`34px Bungee`), document.fonts.load(`500 24px "Space Grotesk"`), document.fonts.load(`600 24px "Space Grotesk"`)]); } catch (e) {}
   hands.forEach(writeHints); panelDirty = true;

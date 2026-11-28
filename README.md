@@ -59,7 +59,7 @@ Sunspot for the Meta Quest, played with your hands (controllers work too). Open 
    - **Path:** pinch tight and draw through the suns. Paths keep the timing you drew, snapped to the beat grid with a loop of 1, 2, 4, 8 or 16 beats (or free, or even steps), each with its own volume fader in the Paths tab.
 3. **Lock** (on to start) stops a fist from grabbing the suns. Turn it off to grab with a fist and stretch with two. **Bring here** puts the suns back in front of you. **Undo** and **Erase** work on paths and dropped spheres.
 4. **Header (every tab):** pause / play, tempo − and +, and Tap. The Arp tab also has **Click tempo**: click your tongue into the mic on the beat.
-5. **Jam tab:** host a jam and read out the 4-digit code, or type a code to join. Everyone pinches the same 3 real spots in the same order (say, three table corners) to calibrate, then you see each other's head, hands and suns in the room. Send your voice so the others can play it too.
+5. **Jam tab:** host a jam and read out the 4-digit code, or type a code to join. Everyone pinches the same 3 real spots in the same order (say, three table corners) to calibrate, then you see each other's head, hands and suns in the room. Height comes from each headset's floor; if things are still off, nudge height and turn. You hear each other live, tempo and play/pause are shared, and everyone's beats line up. Send your voice so the others can play it too.
 6. **Left rail tabs:** Voice, Arp, Tone, Synth, Space (echo synced to the tempo with repeats, tone and ping-pong; room; menu shape: wide at the bottom or tall at the side), Paths and Jam. Pop-ups are off unless you turn them on.
 
 The last recording and your paths are kept on the headset between visits.
