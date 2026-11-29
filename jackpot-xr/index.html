@@ -1,0 +1,1217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Jackpot XR</title>
+<!-- NO-ZOOM GUARD: keep this in every instrument (see CLAUDE.md) -->
+<style>button,a,[role=button]{touch-action:manipulation}*{-webkit-touch-callout:none}html{-webkit-text-size-adjust:100%;text-size-adjust:100%}</style>
+<script>
+(()=>{
+  const stop=e=>e.preventDefault(), o={passive:false};
+  ['gesturestart','gesturechange','gestureend'].forEach(t=>document.addEventListener(t,stop,o)); // iOS pinch
+  document.addEventListener('touchmove',e=>{ if(e.touches.length>1||(e.scale&&e.scale!==1)) e.preventDefault(); },o);
+  document.addEventListener('dblclick',stop,o);
+  let last=0; // iOS double-tap zoom outside buttons
+  document.addEventListener('touchend',e=>{ const n=Date.now(), t=e.target;
+    if(n-last<350&&!(t.closest&&t.closest('button,a,input,select,textarea,label'))) e.preventDefault(); last=n; },o);
+  addEventListener('wheel',e=>{ if(e.ctrlKey||e.metaKey) e.preventDefault(); },o); // trackpad pinch / ctrl+scroll
+  addEventListener('keydown',e=>{ if((e.ctrlKey||e.metaKey)&&['+','-','=','_','0'].includes(e.key)) e.preventDefault(); });
+})();
+</script>
+<script src="../turn-config.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bungee&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none}
+html,body{margin:0;height:100%;background:#1D2A8A;overflow:hidden;color:#fff;font-family:Helvetica,Arial,sans-serif;font-weight:800;touch-action:none;overscroll-behavior:none}
+#gl{position:fixed;inset:0;touch-action:none}
+#gl canvas{display:block;touch-action:none}
+#panelWrap{position:fixed;left:10px;top:max(10px,env(safe-area-inset-top));width:min(430px,62vw);border-radius:22px;overflow:hidden;box-shadow:6px 6px 0 #000;touch-action:none;transition:width .2s}
+#panelWrap.shut{width:calc(min(430px,62vw)*0.1245)}
+#panelWrap canvas{width:min(430px,62vw);display:block;touch-action:none}
+#card{position:fixed;right:12px;bottom:max(12px,env(safe-area-inset-bottom));background:#FFD400;border:5px solid #000;border-radius:22px;box-shadow:7px 7px 0 #000;padding:12px 14px;display:flex;gap:10px;align-items:center}
+#card h1{font-family:Bungee,'Arial Black',Impact,sans-serif;font-weight:400;margin:0 6px 0 2px;font-size:24px;color:#000;letter-spacing:.5px}
+#card button{font-family:Bungee,'Arial Black',Impact,sans-serif;font-size:18px;border:4px solid #000;border-radius:14px;padding:10px 14px;box-shadow:4px 4px 0 #000;cursor:pointer;color:#000;display:flex;gap:8px;align-items:center}
+#card button svg{width:30px;height:22px}
+#mrBtn{background:#00C8FF}
+#vrBtn{background:#FF3DA5}
+#card.inxr{display:none}
+#hint{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);pointer-events:none;opacity:0;transition:opacity .3s}
+#hint.show{opacity:1}
+</style>
+</head>
+<body>
+<div id="gl"></div>
+<div id="panelWrap"></div>
+<div id="card">
+  <h1>JACKPOT</h1>
+  <button id="mrBtn" title="Mixed reality"><svg viewBox="0 0 30 22"><rect x="2" y="5" width="26" height="12" rx="6" fill="#000"/><circle cx="10" cy="11" r="3.5" fill="#FFD400"/><circle cx="20" cy="11" r="3.5" fill="#FFD400"/></svg>MR</button>
+  <button id="vrBtn" title="Virtual reality"><svg viewBox="0 0 30 22"><rect x="2" y="5" width="26" height="12" rx="6" fill="#000"/><path d="M7 11h6M17 11h6" stroke="#FF3DA5" stroke-width="3"/></svg>VR</button>
+</div>
+
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {XRControllerModelFactory} from 'three/addons/webxr/XRControllerModelFactory.js';
+
+/* =====================================================================
+   JACKPOT XR — a Eurorack-style modular synth you patch with cables.
+   Big picture:
+   • One AudioWorklet runs every module, sample by sample. Every output is a "voltage" any input can read,
+     so anything can be patched into anything (like real Eurorack).
+   • The worklet sends back a summary of every output ~94 times a second, plus short waveform windows
+     that the screens ask for. Cables play that history from the output end to the input end, so you
+     watch the signal travel: clock pulses hop along gate wires at the tempo.
+   • Everything is explained with pictures: printed icons, screens, colours by signal type, and peek
+     bubbles that show the live signal at any jack you point at.
+   • Multiplayer: PeerJS, the host keeps the patch, everyone runs the same engine locally on a shared clock.
+   ===================================================================== */
+
+const $ = s => document.querySelector(s);
+const V3 = THREE.Vector3, TAU = Math.PI * 2;
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+let panelDirty = true;
+const BUNGEE = 'Bungee, "Arial Black", Impact, sans-serif';
+
+/* ----------------------------- signal types ----------------------------- */
+const TY = {audio: '#FF2A2A', pitch: '#FFE100', gate: '#00C8FF', cv: '#3DFF2A', any: '#FFFFFF'};
+const TYC = {audio: 0, pitch: 1, gate: 2, cv: 3};
+
+/* ----------------------------- module catalogue -----------------------------
+   Positions are millimetres from the module's top-left corner. A 3U module is 128.5 mm tall; 1 HP = 5.08 mm.
+   g = printed icon over a jack, e = icons printed at the two ends of a knob's travel. */
+const DEFS = {
+  clk: {hp: 8, col: '#FFD400', ink: '#000', icon: 'metro', screen: [4, 14, 32.6, 22],
+    params: [{id: 'bpm', min: 40, max: 240, def: 110, step: 1, x: 20.3, y: 50, r: 8, e: ['p1', 'p8']}, {id: 'run', btn: 1, def: 1, x: 20.3, y: 70.5, g: 'play'}],
+    ins: [], outs: [{id: 'd4', t: 'gate', x: 10.5, y: 92, g: 'p1'}, {id: 'd2', t: 'gate', x: 30.1, y: 92, g: 'p2'}, {id: 'x1', t: 'gate', x: 10.5, y: 113, g: 'p4'}, {id: 'x2', t: 'gate', x: 30.1, y: 113, g: 'p8'}]},
+  seq: {hp: 30, col: '#2F6BFF', ink: '#fff', icon: 'stairs', screen: [8, 14, 136.4, 22],
+    params: [
+      ...[0, 7, 12, 4, 9, 7, 14, 2].map((v, i) => ({id: 'p' + i, min: 0, max: 24, def: v, x: 19 + i * 16.5, y: 49, r: 5})),
+      ...[1, 1, 1, 0, 1, 1, 0, 1].map((v, i) => ({id: 'g' + i, btn: 1, def: v, x: 19 + i * 16.5, y: 67})),
+      {id: 'len', min: 1, max: 8, def: 8, step: 1, x: 76.2, y: 101, r: 6.5, e: ['dots1', 'dots8']}],
+    ins: [{id: 'clk', t: 'gate', x: 16, y: 106, g: 'p4'}, {id: 'rst', t: 'gate', x: 38, y: 106, g: 'reset'}],
+    outs: [{id: 'pitch', t: 'pitch', x: 114, y: 106, g: 'pitch'}, {id: 'gate', t: 'gate', x: 136, y: 106, g: 'gate'}]},
+  lfo: {hp: 10, col: '#16C60C', ink: '#000', icon: 'sineSlow', screen: [4, 14, 42.8, 24],
+    params: [{id: 'rate', min: .05, max: 20, def: 1.5, exp: 1, x: 25.4, y: 52, r: 8, e: ['sineSlow', 'sineFast']}],
+    ins: [{id: 'sync', t: 'gate', x: 25.4, y: 75, g: 'reset'}],
+    outs: [{id: 'sine', t: 'cv', x: 12.5, y: 95, g: 'sine'}, {id: 'tri', t: 'cv', x: 38.3, y: 95, g: 'tri'}, {id: 'saw', t: 'cv', x: 12.5, y: 115, g: 'saw'}, {id: 'sq', t: 'cv', x: 38.3, y: 115, g: 'square'}]},
+  env: {hp: 10, col: '#FF6A00', ink: '#000', icon: 'env', screen: [4, 14, 42.8, 22],
+    params: [{id: 'A', min: .001, max: 4, def: .01, exp: 1, x: 13, y: 48, r: 6, e: ['atkFast', 'atkSlow']}, {id: 'D', min: .01, max: 4, def: .3, exp: 1, x: 37.8, y: 48, r: 6, e: ['decFast', 'decSlow']},
+      {id: 'S', min: 0, max: 1, def: .4, x: 13, y: 69, r: 6, e: ['susLo', 'susHi']}, {id: 'R', min: .01, max: 6, def: .4, exp: 1, x: 37.8, y: 69, r: 6, e: ['relFast', 'relSlow']}],
+    ins: [{id: 'gate', t: 'gate', x: 13, y: 104, g: 'gate'}],
+    outs: [{id: 'env', t: 'cv', x: 37.8, y: 94, g: 'env'}, {id: 'inv', t: 'cv', x: 37.8, y: 115, g: 'envInv'}]},
+  mix: {hp: 12, col: '#B14DFF', ink: '#fff', icon: 'sum', screen: [4, 14, 53, 20],
+    params: [0, 1, 2, 3].map(i => ({id: 'l' + i, min: 0, max: 1, def: .8, x: 37, y: 45 + i * 15.5, r: 5.2})),
+    ins: [0, 1, 2, 3].map(i => ({id: String(i + 1), t: 'audio', x: 13, y: 45 + i * 15.5, g: 'n' + (i + 1), gx: 52, gy: 45 + i * 15.5})),
+    outs: [{id: 'out', t: 'audio', x: 30.5, y: 115, g: 'sum'}]},
+  vco: {hp: 12, col: '#FF2E3E', ink: '#fff', icon: 'saw', screen: [4, 14, 53, 22],
+    params: [{id: 'tune', min: -24, max: 24, def: 0, x: 19, y: 50, r: 8.5, e: ['low', 'high']}, {id: 'fine', min: -50, max: 50, def: 0, x: 46, y: 47, r: 5, e: ['minus', 'plus']},
+      {id: 'fm', min: 0, max: 1, def: 0, x: 19, y: 75, r: 5, e: ['fm0', 'fm1']}, {id: 'pw', min: .05, max: .95, def: .5, x: 46, y: 69, r: 5, e: ['pwNarrow', 'pwWide']}],
+    ins: [{id: 'pitch', t: 'pitch', x: 11, y: 94, g: 'pitch'}, {id: 'fm', t: 'audio', x: 30.5, y: 94, g: 'fm1'}, {id: 'pw', t: 'cv', x: 50, y: 94, g: 'pwNarrow'}],
+    outs: [{id: 'sine', t: 'audio', x: 8.8, y: 115, g: 'sine'}, {id: 'tri', t: 'audio', x: 23.3, y: 115, g: 'tri'}, {id: 'saw', t: 'audio', x: 37.8, y: 115, g: 'saw'}, {id: 'sq', t: 'audio', x: 52.2, y: 115, g: 'square'}]},
+  vcf: {hp: 14, col: '#00B4FF', ink: '#000', icon: 'lp', screen: [4, 14, 63.1, 24],
+    params: [{id: 'cut', min: 20, max: 18000, def: 900, exp: 1, x: 20, y: 54, r: 8.5, e: ['lpLow', 'lpHigh']}, {id: 'res', min: 0, max: 1, def: .3, x: 53, y: 50, r: 6, e: ['resLo', 'resHi']},
+      {id: 'amt', min: -1, max: 1, def: .5, x: 53, y: 73, r: 6, e: ['down', 'up']}, {id: 'drive', min: 0, max: 1, def: 0, x: 20, y: 77, r: 5, e: ['clean', 'dirty']}],
+    ins: [{id: 'in', t: 'audio', x: 14, y: 96, g: 'saw'}, {id: 'cv', t: 'cv', x: 35.5, y: 96, g: 'env'}],
+    outs: [{id: 'lp', t: 'audio', x: 14, y: 116, g: 'lp'}, {id: 'bp', t: 'audio', x: 35.5, y: 116, g: 'bp'}, {id: 'hp', t: 'audio', x: 57, y: 116, g: 'hp'}]},
+  vca: {hp: 8, col: '#FF3DA5', ink: '#000', icon: 'amp', screen: [4, 14, 32.6, 22],
+    params: [{id: 'lvl', min: 0, max: 1, def: 1, x: 20.3, y: 52, r: 7.5, e: ['volLo', 'volHi']}],
+    ins: [{id: 'in', t: 'audio', x: 10.5, y: 84, g: 'sine'}, {id: 'cv', t: 'cv', x: 30.1, y: 84, g: 'env'}],
+    outs: [{id: 'out', t: 'audio', x: 20.3, y: 113, g: 'shaped'}]},
+  scope: {hp: 16, col: '#16161C', ink: '#fff', icon: 'scope', screen: [5, 13, 71.3, 62],
+    params: [{id: 'time', min: 0, max: 1, def: .4, x: 22, y: 89, r: 6, e: ['zoomIn', 'zoomOut']}, {id: 'gain', min: 0, max: 1, def: .5, x: 59, y: 89, r: 6, e: ['ampLo', 'ampHi']}],
+    ins: [{id: 'A', t: 'any', x: 22, y: 113, g: 'n1'}, {id: 'B', t: 'any', x: 59, y: 113, g: 'n2'}], outs: []},
+  out: {hp: 10, col: '#FFFFFF', ink: '#000', icon: 'spk', screen: [4, 14, 42.8, 28],
+    params: [{id: 'vol', min: 0, max: 1, def: .7, x: 25.4, y: 59, r: 8, e: ['volLo', 'volHi']}, {id: 'space', min: 0, max: 1, def: .25, x: 25.4, y: 84, r: 5.5, e: ['dry', 'wet']}],
+    ins: [{id: 'L', t: 'audio', x: 13, y: 111, g: 'spkL'}, {id: 'R', t: 'audio', x: 37.8, y: 111, g: 'spkR'}], outs: []},
+  blank: {hp: 4, col: '#24242c', ink: '#555', icon: null, params: [], ins: [], outs: []}
+};
+const ROWS = [
+  [['clk', 'clk'], ['seq', 'seq'], ['lfo', 'lfo'], ['env1', 'env'], ['env2', 'env'], ['mix', 'mix'], ['b1', 'blank']],
+  [['vco1', 'vco'], ['vco2', 'vco'], ['vcf', 'vcf'], ['vca1', 'vca'], ['vca2', 'vca'], ['scope', 'scope'], ['out', 'out'], ['b2', 'blank']]
+];
+const HP = .00508, ROWH = .1285, CASEW = 84 * HP, ROWTOP = [.1300, -.0015];
+const MODS = [], MID = {};
+let NOUT = 0;
+ROWS.forEach((row, r) => { let hp = 0; for (const [id, type] of row) { const d = DEFS[type]; const m = {id, type, d, row: r, i: MODS.length, x0: -CASEW / 2 + hp * HP, w: d.hp * HP, ob: NOUT,
+  pv: d.params.map(p => p.def)}; NOUT += d.outs.length; hp += d.hp; MID[id] = m.i; MODS.push(m); } });
+const OUTTYPE = []; MODS.forEach(m => m.d.outs.forEach(o => OUTTYPE.push(o.t)));
+const DSP_ORDER = ['clk', 'seq', 'lfo', 'env1', 'env2', 'vco2', 'vco1', 'mix', 'vcf', 'vca1', 'vca2', 'out'].map(id => MID[id]);
+const pIdx = (m, id) => MODS[m].d.params.findIndex(p => p.id === id);
+const iIdx = (m, id) => MODS[m].d.ins.findIndex(p => p.id === id);
+const oIdx = (m, id) => MODS[m].d.outs.findIndex(p => p.id === id);
+const mm = (m, x, y) => new V3(m.x0 + x / 1000, ROWTOP[m.row] - y / 1000, 0);
+
+/* ----------------------------- presets (also used as step-by-step builds) ----------------------------- */
+const PRESETS = [
+  {chain: ['vco', 'out'], cables: [['vco1', 'saw', 'out', 'L']], params: {out: {vol: .45}}},
+  {chain: ['clk', 'env', 'vco', 'vca', 'out'], cables: [['clk', 'x1', 'env1', 'gate'], ['vco1', 'sq', 'vca1', 'in'], ['env1', 'env', 'vca1', 'cv'], ['vca1', 'out', 'out', 'L']],
+    params: {env1: {A: .002, D: .18, S: 0, R: .15}, vco1: {tune: 7}}},
+  {chain: ['clk', 'seq', 'vco', 'vcf', 'vca', 'out'], cables: [['clk', 'x2', 'seq', 'clk'], ['seq', 'pitch', 'vco1', 'pitch'], ['seq', 'gate', 'env1', 'gate'], ['vco1', 'saw', 'vcf', 'in'], ['vcf', 'lp', 'vca1', 'in'],
+    ['env1', 'env', 'vca1', 'cv'], ['env1', 'env', 'vcf', 'cv'], ['vca1', 'out', 'out', 'L'], ['vca1', 'out', 'scope', 'A']],
+    params: {vcf: {cut: 260, res: .55, amt: .55}, env1: {A: .003, D: .22, S: .15, R: .25}}},
+  {chain: ['seq', 'vco', 'mix', 'vcf', 'lfo', 'out'], cables: [['clk', 'x1', 'seq', 'clk'], ['seq', 'pitch', 'vco1', 'pitch'], ['seq', 'pitch', 'vco2', 'pitch'], ['vco1', 'saw', 'mix', '1'], ['vco2', 'sq', 'mix', '2'],
+    ['mix', 'out', 'vcf', 'in'], ['lfo', 'sine', 'vcf', 'cv'], ['vcf', 'lp', 'out', 'L'], ['lfo', 'sine', 'scope', 'A'], ['vcf', 'lp', 'scope', 'B']],
+    params: {vco1: {tune: -12}, vco2: {tune: -12, fine: 14}, lfo: {rate: 2.2}, vcf: {cut: 420, res: .72, amt: .55}, seq: {len: 4}, mix: {l0: .7, l1: .6}}},
+  {chain: ['vco', 'vco', 'env', 'vca', 'out'], cables: [['clk', 'x1', 'env1', 'gate'], ['clk', 'x1', 'seq', 'clk'], ['seq', 'pitch', 'vco1', 'pitch'], ['seq', 'pitch', 'vco2', 'pitch'], ['vco2', 'sine', 'vco1', 'fm'],
+    ['vco1', 'sine', 'vca1', 'in'], ['env1', 'env', 'vca1', 'cv'], ['vca1', 'out', 'out', 'L'], ['vco1', 'sine', 'scope', 'A']],
+    params: {vco1: {tune: 12, fm: .35}, vco2: {tune: 19}, env1: {A: .002, D: .9, S: 0, R: 1.2}, out: {space: .45}}},
+  {chain: ['clk', 'env', 'vco', 'vca', 'out', 'seq'], cables: [['clk', 'x2', 'seq', 'clk'], ['seq', 'pitch', 'vco1', 'pitch'], ['seq', 'gate', 'env1', 'gate'], ['vco1', 'saw', 'vcf', 'in'], ['vcf', 'lp', 'vca1', 'in'],
+    ['env1', 'env', 'vca1', 'cv'], ['env1', 'env', 'vcf', 'cv'], ['vca1', 'out', 'out', 'L'], ['clk', 'x1', 'env2', 'gate'], ['env2', 'env', 'vco2', 'pitch'], ['vco2', 'sine', 'vca2', 'in'], ['env2', 'env', 'vca2', 'cv'], ['vca2', 'out', 'out', 'R']],
+    params: {vcf: {cut: 300, res: .5, amt: .5}, env1: {A: .003, D: .2, S: .1, R: .2}, vco2: {tune: -24}, env2: {A: .001, D: .2, S: 0, R: .12}}}
+];
+
+/* ============================== audio engine (AudioWorklet) ============================== */
+const WORKLET = `
+const TAU=Math.PI*2, DIV=[.25,.5,1,2];
+function blep(t,dt){ if(t<dt){t/=dt;return t+t-t*t-1;} if(t>1-dt){t=(t-1)/dt;return t*t+t+t+1;} return 0; }
+const P5=[0,2,4,7,9,12];
+function qp(s){ s=s<0?0:s>24?24:s; const o=Math.floor(s/12), r=s-o*12; let best=0,bd=99; const P=P5; for(let i=0;i<6;i++){const d=Math.abs(P[i]-r); if(d<bd){bd=d;best=P[i];}} return o*12+best; }
+function inp(o,ins,k){ const s=ins[k]; return s>=0?o[s]:0; }
+const FR=8192, SR=4096;
+class Eng extends AudioWorkletProcessor{
+  constructor(){ super(); this.M=[]; this.order=[]; this.N=0; this.off=0; this.blk=0; this.watch=[]; this.fi=0; this.si=0; this.sc=0; this.port.onmessage=e=>this.msg(e.data); }
+  msg(d){
+    if(d.t==='setup'){ const N=this.N=d.N; this.o=new Float32Array(N); this.ty=Int8Array.from(d.ty); this.fast=new Float32Array(N*FR); this.slow=new Float32Array(N*SR);
+      this.acc=new Float32Array(N); this.acc2=new Float32Array(N); this.order=d.order;
+      this.M=d.mods.map(x=>({k:x.k, ob:x.ob, ins:Int32Array.from(x.ins), p:Float64Array.from(x.p), s:{ph:0,st:-1,lc:0,lr:0,v:0,stg:0,ic1:0,ic2:0,lg:0,g:0}, ex:[0,0], c:[0,0,0]})); }
+    else if(d.t==='p'){ const m=this.M[d.m]; if(m) m.p[d.i]=d.v; }
+    else if(d.t==='in'){ const m=this.M[d.m]; if(m) m.ins[d.i]=d.src; }
+    else if(d.t==='off') this.off=d.v;
+    else if(d.t==='step'){ const m=this.M[d.m]; if(m) m.s.st=d.v; }
+    else if(d.t==='watch') this.watch=d.w;
+  }
+  process(_, outs){
+    const L=outs[0][0], R=outs[0][1]||outs[0][0], n=L.length, sr=sampleRate, M=this.M, O=this.order;
+    if(!M.length){ return true; }
+    const o=this.o, N=this.N, ty=this.ty, acc=this.acc, acc2=this.acc2, fast=this.fast, slow=this.slow;
+    for(let j=0;j<O.length;j++){ const m=M[O[j]], p=m.p; if(m.k==='env'){ m.c[1]=Math.exp(-4.6/(Math.max(.001,p[1])*sr)); m.c[2]=Math.exp(-4.6/(Math.max(.001,p[3])*sr)); } }
+    const t0=currentFrame/sr+this.off;
+    for(let i=0;i<n;i++){
+      const t=t0+i/sr; let oL=0,oR=0;
+      for(let j=0;j<O.length;j++){ const m=M[O[j]], p=m.p, s=m.s, ins=m.ins, b=m.ob;
+        switch(m.k){
+          case 'clk': { const run=p[1]>.5, bt=t*p[0]/60; for(let q=0;q<4;q++){ const x=bt*DIV[q]; o[b+q]=run&&(x-Math.floor(x))<.5?1:0; } m.ex[0]=bt-Math.floor(bt); m.ex[1]=run?1:0; break; }
+          case 'seq': { const c=inp(o,ins,0)>.5, r=inp(o,ins,1)>.5, len=Math.max(1,Math.min(8,Math.round(p[16])));
+            if(r&&!s.lr) s.st=-1; if(c&&!s.lc) s.st=(s.st+1)%len; if(s.st>=len) s.st=s.st%len; s.lc=c; s.lr=r;
+            const st=s.st<0?0:s.st; o[b]=qp(p[st])/12; o[b+1]=(c&&s.st>=0&&p[8+st]>.5)?1:0; m.ex[0]=s.st; break; }
+          case 'lfo': { const y=inp(o,ins,0)>.5; if(y&&!s.lg) s.ph=0; s.lg=y; s.ph+=p[0]/sr; if(s.ph>=1) s.ph-=1; const ph=s.ph;
+            o[b]=Math.sin(TAU*ph); o[b+1]=ph<.5?4*ph-1:3-4*ph; o[b+2]=2*ph-1; o[b+3]=ph<.5?1:-1; m.ex[0]=ph; break; }
+          case 'env': { const g=inp(o,ins,0)>.5; if(g&&!s.lg) s.stg=1; else if(!g&&s.lg&&s.stg) s.stg=4; s.lg=g;
+            if(s.stg===1){ s.v+=1/(Math.max(.0005,p[0])*sr); if(s.v>=1){ s.v=1; s.stg=2; } }
+            else if(s.stg===2){ s.v=p[2]+(s.v-p[2])*m.c[1]; if(Math.abs(s.v-p[2])<1e-4) s.stg=3; }
+            else if(s.stg===3) s.v=p[2];
+            else if(s.stg===4){ s.v*=m.c[2]; if(s.v<1e-4){ s.v=0; s.stg=0; } }
+            o[b]=s.v; o[b+1]=-s.v; m.ex[0]=s.stg; m.ex[1]=s.v; break; }
+          case 'mix': { o[b]=inp(o,ins,0)*p[0]*p[0]+inp(o,ins,1)*p[1]*p[1]+inp(o,ins,2)*p[2]*p[2]+inp(o,ins,3)*p[3]*p[3]; break; }
+          case 'vco': { let f=130.8128*Math.pow(2,p[0]/12+p[1]/1200+inp(o,ins,0)+inp(o,ins,1)*p[2]*2); f=f<.05?.05:f>18000?18000:f; const dt=f/sr;
+            s.ph+=dt; if(s.ph>=1) s.ph-=1; const ph=s.ph; let pw=p[3]+inp(o,ins,2)*.45; pw=pw<.03?.03:pw>.97?.97:pw;
+            o[b]=Math.sin(TAU*ph); o[b+1]=ph<.5?4*ph-1:3-4*ph; o[b+2]=2*ph-1-blep(ph,dt); o[b+3]=(ph<pw?1:-1)+blep(ph,dt)-blep((ph-pw+1)%1,dt); m.ex[0]=f; break; }
+          case 'vcf': { let fc=p[0]*Math.pow(2,inp(o,ins,1)*p[2]*5); fc=fc<20?20:fc>sr*.45?sr*.45:fc;
+            const g=Math.tan(Math.PI*fc/sr), k=2-1.96*p[1], a1=1/(1+g*(g+k)), a2=g*a1, a3=g*a2;
+            let x=inp(o,ins,0); if(p[3]>.001) x=(1-p[3])*x+p[3]*Math.tanh(x*4);
+            const v3=x-s.ic2, v1=a1*s.ic1+a2*v3, v2=s.ic2+a2*s.ic1+a3*v3; s.ic1=2*v1-s.ic1; s.ic2=2*v2-s.ic2;
+            if(!(Math.abs(s.ic1)<1e6&&Math.abs(s.ic2)<1e6)){ s.ic1=0; s.ic2=0; }
+            o[b]=Math.tanh(v2); o[b+1]=Math.tanh(v1); o[b+2]=Math.tanh(x-k*v1-v2); m.ex[0]=fc; break; }
+          case 'vca': { let gn=p[0]*p[0]*(ins[1]>=0?Math.max(0,o[ins[1]]):1); s.g+=(gn-s.g)*.02; o[b]=inp(o,ins,0)*s.g; m.ex[0]=s.g; break; }
+          case 'out': { const v=p[0]*p[0], a=ins[0]>=0, c=ins[1]>=0; const l=a?o[ins[0]]:(c?o[ins[1]]:0), r=c?o[ins[1]]:l; oL+=l*v; oR+=r*v; break; }
+        }
+      }
+      L[i]=Math.tanh(oL*.8); if(R!==L) R[i]=Math.tanh(oR*.8);
+      const fi=this.fi;
+      for(let q=0;q<N;q++){ const v=o[q], y=ty[q]; fast[q*FR+fi]=v;
+        if(y===0){ const a=v<0?-v:v; if(a>acc[q]) acc[q]=a; if(a>acc2[q]) acc2[q]=a; }
+        else if(y===2){ if(v>acc[q]) acc[q]=v; if(v>acc2[q]) acc2[q]=v; }
+        else { acc[q]=v; acc2[q]=v; } }
+      this.fi=(fi+1)&(FR-1);
+      if(++this.sc>=64){ this.sc=0; const si=this.si; for(let q=0;q<N;q++){ slow[q*SR+si]=acc2[q]; if(ty[q]===0||ty[q]===2) acc2[q]=0; } this.si=(si+1)&(SR-1); }
+    }
+    this.blk++;
+    if((this.blk&3)===0){ const ex=new Float32Array(M.length*2); for(let j=0;j<M.length;j++){ ex[j*2]=M[j].ex[0]; ex[j*2+1]=M[j].ex[1]; }
+      this.port.postMessage({t:'s', v:acc.slice(0), ex, ct:currentTime}); for(let q=0;q<N;q++) if(ty[q]===0||ty[q]===2) acc[q]=0; }
+    if(this.blk%10===0&&this.watch.length){ const res=[], tr=[];
+      for(const w of this.watch){ const a=new Float32Array(w.n), R2=w.slow?SR:FR, ring=w.slow?slow:fast, head=w.slow?this.si:this.fi, base=w.o*R2;
+        for(let k=0;k<w.n;k++){ const pos=(head-1-(w.n-1-k)*w.dec)%R2; a[k]=ring[base+(pos<0?pos+R2:pos)]; } res.push(a); tr.push(a.buffer); }
+      this.port.postMessage({t:'w', keys:this.watch.map(w=>w.key), w:res}, tr); }
+    return true;
+  }
+}
+registerProcessor('jackpot', Eng);
+`;
+let ctx = null, node = null, master = null, wet = null, comp = null, audioP = null;
+const SUM = new Float32Array(NOUT), EX = new Float32Array(MODS.length * 2), HIST = new Float32Array(NOUT * 128);
+let hi = 0, SUMRATE = 94, lastSumAt = 0;
+const WIN = new Map();
+function makeIR(sec) { const sr = ctx.sampleRate, n = Math.floor(sr * sec), b = ctx.createBuffer(2, n, sr);
+  for (let c = 0; c < 2; c++) { const d = b.getChannelData(c); for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 2.6); } return b; }
+function unlock() {
+  if (!ctx) {
+    ctx = new (window.AudioContext || window.webkitAudioContext)({latencyHint: 'interactive'});
+    comp = ctx.createDynamicsCompressor(); comp.threshold.value = -10; comp.ratio.value = 4; comp.connect(ctx.destination);
+    master = ctx.createGain(); master.connect(comp);
+    const cv = ctx.createConvolver(); cv.buffer = makeIR(2.4); wet = ctx.createGain(); master.connect(cv); cv.connect(wet); wet.connect(comp); applySpace();
+    audioP = (async () => {
+      try { await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], {type: 'application/javascript'}))); }
+      catch (e) { flash('#FF2A2A'); console.warn('worklet failed', e); return; }
+      node = new AudioWorkletNode(ctx, 'jackpot', {numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2]});
+      node.connect(master); node.port.onmessage = onEngine; sendSetup(); SUMRATE = ctx.sampleRate / 512;
+    })();
+  }
+  if (ctx.state !== 'running') ctx.resume();
+}
+function sendSetup() {
+  if (!node) return;
+  node.port.postMessage({t: 'setup', N: NOUT, ty: OUTTYPE.map(t => TYC[t]), order: DSP_ORDER,
+    mods: MODS.map(m => ({k: m.type, ob: m.ob, ins: m.d.ins.map((_, i) => srcOf(m.i, i)), p: m.pv.slice()}))});
+  node.port.postMessage({t: 'off', v: NET.off}); lastWatchSig = '';
+}
+function onEngine(e) {
+  const d = e.data;
+  if (d.t === 's') { SUM.set(d.v); EX.set(d.ex); for (let q = 0; q < NOUT; q++) HIST[q * 128 + hi] = d.v[q]; hi = (hi + 1) & 127; lastSumAt = performance.now(); }
+  else if (d.t === 'w') { d.keys.forEach((k, i) => WIN.set(k, d.w[i])); }
+}
+const histAt = (o, lag) => { const k = clamp(Math.round(lag * SUMRATE), 0, 126); return HIST[o * 128 + ((hi - 1 - k) & 127)]; };
+const exOf = (mi, k) => EX[mi * 2 + k];
+function applySpace() { if (wet) wet.gain.value = MODS[MID.out].pv[pIdx(MID.out, 'space')] * .7; }
+function tick(f = 1200, len = .05, lvl = .12) { if (!ctx || ctx.state !== 'running') return; const t = ctx.currentTime, o = ctx.createOscillator(), g = ctx.createGain();
+  o.frequency.setValueAtTime(f, t); o.frequency.exponentialRampToValueAtTime(f * .5, t + len); g.gain.setValueAtTime(lvl, t); g.gain.exponentialRampToValueAtTime(.0001, t + len);
+  o.connect(g); g.connect(comp); o.start(t); o.stop(t + len + .02); }
+
+/* watch windows: screens/bubbles ask for live waveforms every frame; the list is sent to the engine when it changes */
+let WATCH = [], lastWatchSig = '';
+const ADAPT = new Float32Array(NOUT).fill(2);
+function want(o, kind) {  // kind: 'fast' (trigger-locked audio wave), 'slow:dec' (scrolling)
+  let key, w;
+  if (kind === 'fast') { const dec = ADAPT[o] | 0 || 1; key = o + 'f' + dec; w = {key, o, n: 512, dec, slow: false}; }
+  else { const dec = +kind.split(':')[1] || 4; key = o + 's' + dec; w = {key, o, n: 256, dec, slow: true}; }
+  if (!WATCH.some(x => x.key === key)) WATCH.push(w);
+  return WIN.get(key);
+}
+function flushWatch() { if (screenFlip !== 1) return; const sig = WATCH.map(w => w.key).join(','); if (sig !== lastWatchSig && node) { node.port.postMessage({t: 'watch', w: WATCH}); lastWatchSig = sig; } WATCH = []; }
+function triggered(a, o) {  // locks the wave on a rising zero crossing and adapts the zoom to show ~3 cycles
+  if (!a) return null; const n = a.length, h = n >> 1; let st = -1, cr = 0;
+  for (let i = 1; i < n; i++) if (a[i - 1] < 0 && a[i] >= 0) { cr++; if (st < 0 && i < h) st = i; }
+  if (o != null && cr > 0) { const per = n / cr, want = 90, nd = clamp(ADAPT[o] * per / want, 1, 16); if (nd / ADAPT[o] > 1.4 || nd / ADAPT[o] < .7) ADAPT[o] = Math.round(nd); }
+  else if (o != null && cr === 0 && ADAPT[o] < 16) ADAPT[o] = Math.min(16, ADAPT[o] * 2);
+  return a.subarray(st < 0 ? 0 : st, (st < 0 ? 0 : st) + h);
+}
+
+/* ============================== patch state + undo ============================== */
+const CABLES = new Map(), INOCC = new Map();   // INOCC: "mod:in" → cable id
+let UNDO = [], REDO = [], cid = 0;
+const newId = () => (NET.me || 's') + '-' + (++cid) + '-' + Math.floor(Math.random() * 1e4);
+function srcOf(mi, ii) { const id = INOCC.get(mi + ':' + ii); if (!id) return -1; const c = CABLES.get(id); return c ? MODS[c.fo[0]].ob + c.fo[1] : -1; }
+function exec(op) {   // applies an op and returns the op that undoes it
+  switch (op.k) {
+    case 'p': { const prev = MODS[op.m].pv[op.i]; setParam(op.m, op.i, op.v); return {k: 'p', m: op.m, i: op.i, v: prev}; }
+    case 'c+': { const old = INOCC.get(op.c.ti[0] + ':' + op.c.ti[1]); const inv = []; if (old && old !== op.c.id) inv.push(exec({k: 'c-', id: old})); addCable(op.c); inv.unshift({k: 'c-', id: op.c.id}); return inv.length > 1 ? {k: 'b', ops: inv} : inv[0]; }
+    case 'c-': { const c = CABLES.get(op.id); if (!c) return {k: 'b', ops: []}; const data = {id: c.id, fo: c.fo.slice(), ti: c.ti.slice()}; removeCable(op.id); return {k: 'c+', c: data}; }
+    case 'b': { const inv = op.ops.map(exec); return {k: 'b', ops: inv.reverse()}; }
+    case 'all': { const prev = snapshot(); loadState(op.s); return {k: 'all', s: prev}; }
+  }
+  return {k: 'b', ops: []};
+}
+function run(op) { const inv = exec(op); netOp(op); dirty(); return inv; }
+function act(op) { UNDO.push(run(op)); if (UNDO.length > 120) UNDO.shift(); REDO = []; panelDirty = true; }
+function undo() { const op = UNDO.pop(); if (!op) return tick(300); REDO.push(run(op)); tick(700); panelDirty = true; }
+function redo() { const op = REDO.pop(); if (!op) return tick(300); UNDO.push(run(op)); tick(900); panelDirty = true; }
+function snapshot() { return {p: Object.fromEntries(MODS.map(m => [m.id, m.pv.slice()])), c: [...CABLES.values()].map(c => ({id: c.id, fo: c.fo.slice(), ti: c.ti.slice()}))}; }
+function loadState(s) {
+  for (const id of [...CABLES.keys()]) removeCable(id);
+  for (const m of MODS) { const v = s.p && s.p[m.id]; if (v) v.forEach((x, i) => { if (i < m.pv.length && isFinite(x)) setParam(m.i, i, x); }); }
+  for (const c of s.c || []) addCable(c);
+}
+let saveT = 0;
+function dirty() { clearTimeout(saveT); saveT = setTimeout(() => { try { localStorage.setItem('jackpot-xr', JSON.stringify(snapshot())); } catch (e) {} }, 400); }
+function presetOps(pi, withCables) {
+  const P = PRESETS[pi], ops = [];
+  for (const m of MODS) m.d.params.forEach((p, i) => { if (m.id === 'clk' && p.id === 'bpm') return; let v = p.def; const ov = P.params[m.id]; if (ov && ov[p.id] != null) v = ov[p.id]; if (m.id === 'clk' && p.id === 'run') v = 1; if (m.pv[i] !== v) ops.push({k: 'p', m: m.i, i, v}); });
+  for (const id of CABLES.keys()) ops.push({k: 'c-', id});
+  if (withCables) for (const c of presetCables(pi)) ops.push({k: 'c+', c: {id: newId(), fo: c.fo, ti: c.ti}});
+  return {k: 'b', ops};
+}
+const presetCables = pi => PRESETS[pi].cables.map(([a, ao, b, bi]) => ({fo: [MID[a], oIdx(MID[a], ao)], ti: [MID[b], iIdx(MID[b], bi)]}));
+
+/* ============================== three.js scene ============================== */
+const renderer = new THREE.WebGLRenderer({antialias: true, alpha: true});
+renderer.setPixelRatio(Math.min(2, devicePixelRatio)); renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.xr.enabled = true; renderer.xr.setReferenceSpaceType('local-floor');
+$('#gl').appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const BG = new THREE.Color('#1D2A8A'); scene.background = BG;
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, .004, 200);
+camera.position.set(0, 1.25, .62);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 1.08, 0); controls.enableDamping = true; controls.minDistance = .08; controls.maxDistance = 4; controls.update();
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+scene.add(new THREE.HemisphereLight('#ffffff', '#30305a', 1.6));
+const sun = new THREE.DirectionalLight('#ffffff', 1.8); sun.position.set(.6, 2.5, 1.4); scene.add(sun);
+
+function canvasTex(w, h) { const cv = document.createElement('canvas'); cv.width = w; cv.height = h; const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4; return {cv, g: cv.getContext('2d'), t}; }
+
+/* VR-only playground world (hidden in passthrough) */
+const world = new THREE.Group(); scene.add(world);
+(function buildWorld() {
+  const F = canvasTex(1024, 1024), g = F.g;
+  g.fillStyle = '#2F6BFF'; g.fillRect(0, 0, 1024, 1024);
+  const cols = ['#FFD400', '#FF2E3E', '#16C60C', '#FF6A00', '#B14DFF', '#00C8FF'];
+  for (let i = 9; i > 0; i--) { g.beginPath(); g.arc(512, 512, i * 56, 0, TAU); g.fillStyle = i % 2 ? cols[i % cols.length] : '#2F6BFF'; g.fill(); }
+  const floor = new THREE.Mesh(new THREE.CircleGeometry(7, 64), new THREE.MeshStandardMaterial({map: F.t, roughness: .9}));
+  floor.rotation.x = -Math.PI / 2; world.add(floor);
+  const desk = new THREE.Group(), top = new THREE.Mesh(new THREE.BoxGeometry(1.1, .05, .6), new THREE.MeshStandardMaterial({color: '#FFD400', roughness: .6})); top.position.y = -.025; desk.add(top);
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) { const leg = new THREE.Mesh(new THREE.CylinderGeometry(.025, .025, 1, 12), new THREE.MeshStandardMaterial({color: '#FF2E3E'})); leg.position.set(sx * .5, -.55, sz * .25); desk.add(leg); }
+  desk.position.set(0, .9, -.05); world.add(desk); world.userData.desk = desk;
+})();
+
+/* ----------------------------- glyph library: every label in the app is a picture ----------------------------- */
+function glyph(g, name, cx, cy, s, col, lw) {
+  g.save(); g.translate(cx, cy); g.strokeStyle = col; g.fillStyle = col; g.lineWidth = lw || Math.max(1.5, s * .17); g.lineCap = 'round'; g.lineJoin = 'round';
+  const W = s, H = s * .62;
+  const fn = (f, n = 56, a = -W, b = W, amp = H) => { g.beginPath(); for (let i = 0; i <= n; i++) { const u = i / n, x = a + (b - a) * u, y = -f(u) * amp; i ? g.lineTo(x, y) : g.moveTo(x, y); } g.stroke(); };
+  const poly = pts => { g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x * W, y * H) : g.moveTo(x * W, y * H)); g.stroke(); };
+  const pulses = n => { const step = 2 / n; const pts = [[-1, .8]]; for (let i = 0; i < n; i++) { const x = -1 + i * step; pts.push([x, .8], [x, -.8], [x + step * .5, -.8], [x + step * .5, .8]); } pts.push([1, .8]); poly(pts); };
+  const lpCurve = (fc, res, kind = 'lp') => fn(u => { const f = Math.pow(10, u * 2 - 1), w = f / fc, k = 2 - 1.9 * res; let m;
+    const den = Math.sqrt((1 - w * w) ** 2 + (k * w) ** 2); m = kind === 'lp' ? 1 / den : kind === 'hp' ? w * w / den : k * w / den; return clamp(m, 0, 2.2) * .8 - .7; });
+  const arrow = (x0, y0, x1, y1) => { g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke(); const a = Math.atan2(y1 - y0, x1 - x0), h = s * .45;
+    g.beginPath(); g.moveTo(x1, y1); g.lineTo(x1 - h * Math.cos(a - .5), y1 - h * Math.sin(a - .5)); g.lineTo(x1 - h * Math.cos(a + .5), y1 - h * Math.sin(a + .5)); g.closePath(); g.fill(); };
+  const spk = (dir, big) => { g.beginPath(); g.moveTo(-W * .55 * dir, -H * .35); g.lineTo(-W * .25 * dir, -H * .35); g.lineTo(W * .1 * dir, -H * .9); g.lineTo(W * .1 * dir, H * .9); g.lineTo(-W * .25 * dir, H * .35); g.lineTo(-W * .55 * dir, H * .35); g.closePath(); g.fill();
+    for (let i = 1; i <= (big ? 2 : 1); i++) { g.beginPath(); g.arc(W * .1 * dir, 0, W * .32 * i, dir > 0 ? -.8 : Math.PI - .8, dir > 0 ? .8 : Math.PI + .8); g.stroke(); } };
+  const envShape = (a, d, sl, r, inv) => { const pts = [[-1, 0], [-1 + a, 1], [-1 + a + d, sl], [1 - r, sl], [1, 0]]; poly(pts.map(([x, y]) => [x, inv ? (y * 1.6 - .8) * 1 : .8 - y * 1.6])); };
+  switch (name) {
+    case 'sine': fn(u => Math.sin(u * TAU)); break;
+    case 'tri': fn(u => u < .25 ? u * 4 : u < .75 ? 2 - u * 4 : u * 4 - 4); break;
+    case 'saw': poly([[-1, .8], [0, -.8], [0, .8], [1, -.8], [1, .8]]); break;
+    case 'square': poly([[-1, .8], [-1, -.8], [0, -.8], [0, .8], [1, .8], [1, -.8]]); break;
+    case 'sineSlow': fn(u => Math.sin(u * TAU * .75)); break;
+    case 'sineFast': fn(u => Math.sin(u * TAU * 5), 90); break;
+    case 'low': fn(u => Math.sin(u * TAU * .5) * .9); break;
+    case 'high': fn(u => Math.sin(u * TAU * 4) * .9, 90); break;
+    case 'fm0': fn(u => Math.sin(u * TAU * 2)); break;
+    case 'fm1': fn(u => Math.sin(u * TAU * 2 + 2.2 * Math.sin(u * TAU * 5)), 90); break;
+    case 'pwNarrow': poly([[-1, .8], [-.8, .8], [-.8, -.8], [-.55, -.8], [-.55, .8], [.2, .8], [.2, -.8], [.45, -.8], [.45, .8], [1, .8]]); break;
+    case 'pwWide': poly([[-1, .8], [-.9, .8], [-.9, -.8], [-.05, -.8], [-.05, .8], [.1, .8], [.1, -.8], [.95, -.8], [.95, .8]]); break;
+    case 'p1': pulses(1); break; case 'p2': pulses(2); break; case 'p4': pulses(4); break; case 'p8': pulses(7); break;
+    case 'gate': poly([[-1, .8], [-.5, .8], [-.5, -.8], [.5, -.8], [.5, .8], [1, .8]]); break;
+    case 'metro': pulses(3); break;
+    case 'reset': g.beginPath(); g.moveTo(-W * .7, -H); g.lineTo(-W * .7, H); g.stroke(); arrow(W * .9, 0, -W * .45, 0); break;
+    case 'pitch': poly([[-1, .9], [-.5, .9], [-.5, .3], [0, .3], [0, -.3], [.5, -.3], [.5, -.9], [1, -.9]]); break;
+    case 'stairs': poly([[-1, .9], [-1, .45], [-.5, .45], [-.5, 0], [0, 0], [0, .3], [.5, .3], [.5, -.6], [1, -.6], [1, .9]]); break;
+    case 'env': envShape(.25, .35, .45, .45); break;
+    case 'envInv': envShape(.25, .35, .45, .45, true); break;
+    case 'shaped': fn(u => Math.sin(u * TAU * 5) * Math.exp(-u * 3) * (u < .06 ? u / .06 : 1), 90); break;
+    case 'atkFast': envShape(.05, .4, .4, .5); break; case 'atkSlow': envShape(.95, .25, .4, .2); break;
+    case 'decFast': envShape(.15, .08, .2, .3); break; case 'decSlow': envShape(.15, 1.1, .2, .3); break;
+    case 'susLo': envShape(.25, .3, .12, .4); break; case 'susHi': envShape(.25, .3, .9, .4); break;
+    case 'relFast': envShape(.25, .3, .5, .08); break; case 'relSlow': envShape(.2, .2, .5, 1.1); break;
+    case 'lp': lpCurve(1, .45); break; case 'bp': lpCurve(1, .5, 'bp'); break; case 'hp': lpCurve(1, .45, 'hp'); break;
+    case 'lpLow': lpCurve(.2, .2); break; case 'lpHigh': lpCurve(4.5, .2); break;
+    case 'resLo': lpCurve(1.2, 0); break; case 'resHi': lpCurve(1.2, .88); break;
+    case 'clean': fn(u => Math.sin(u * TAU)); break; case 'dirty': fn(u => clamp(Math.sin(u * TAU) * 2.8, -1, 1)); break;
+    case 'down': arrow(0, -H, 0, H * 1.1); break; case 'up': arrow(0, H, 0, -H * 1.1); break;
+    case 'minus': g.beginPath(); g.moveTo(-W * .6, 0); g.lineTo(W * .6, 0); g.stroke(); break;
+    case 'plus': g.beginPath(); g.moveTo(-W * .6, 0); g.lineTo(W * .6, 0); g.moveTo(0, -W * .6); g.lineTo(0, W * .6); g.stroke(); break;
+    case 'volLo': g.beginPath(); g.moveTo(-W, H * .7); g.lineTo(W, H * .7); g.lineTo(W, H * .4); g.closePath(); g.fill(); break;
+    case 'volHi': g.beginPath(); g.moveTo(-W, H * .9); g.lineTo(W, H * .9); g.lineTo(W, -H * .9); g.closePath(); g.fill(); break;
+    case 'ampLo': fn(u => Math.sin(u * TAU * 2) * .3); break; case 'ampHi': fn(u => Math.sin(u * TAU * 2) * 1.1); break;
+    case 'zoomIn': fn(u => Math.sin(u * TAU * .8)); break; case 'zoomOut': fn(u => Math.sin(u * TAU * 6), 90); break;
+    case 'amp': g.beginPath(); g.moveTo(-W * .8, -H * 1.1); g.lineTo(W * .9, 0); g.lineTo(-W * .8, H * 1.1); g.closePath(); g.stroke(); break;
+    case 'sum': poly([[-1, -.9], [0, 0], [-1, 0], [0, 0], [-1, .9], [0, 0]]); arrow(0, 0, W, 0); break;
+    case 'scope': g.strokeRect(-W, -H * 1.1, W * 2, H * 2.2); fn(u => Math.sin(u * TAU * 1.5) * .7, 40, -W * .8, W * .8); break;
+    case 'spk': spk(1, true); break; case 'spkL': spk(-1, false); break; case 'spkR': spk(1, false); break;
+    case 'dry': g.beginPath(); g.arc(0, 0, W * .22, 0, TAU); g.fill(); break;
+    case 'wet': for (let i = 0; i < 3; i++) { g.globalAlpha = 1 - i * .3; g.beginPath(); g.arc(0, 0, W * (.22 + i * .32), 0, TAU); i ? g.stroke() : g.fill(); } g.globalAlpha = 1; break;
+    case 'dots1': g.beginPath(); g.arc(0, 0, W * .25, 0, TAU); g.fill(); break;
+    case 'dots8': for (let i = 0; i < 8; i++) { g.beginPath(); g.arc(-W + (i % 4) * W * .66, (i < 4 ? -1 : 1) * H * .45, W * .16, 0, TAU); g.fill(); } break;
+    case 'n1': case 'n2': case 'n3': case 'n4': { const k = +name[1]; for (let i = 0; i < k; i++) { g.beginPath(); g.arc((i - (k - 1) / 2) * W * .55, 0, W * .2, 0, TAU); g.fill(); } break; }
+    case 'play': g.beginPath(); g.moveTo(-W * .55, -W * .7); g.lineTo(W * .7, 0); g.lineTo(-W * .55, W * .7); g.closePath(); g.fill(); break;
+    case 'pause': g.fillRect(-W * .6, -W * .7, W * .4, W * 1.4); g.fillRect(W * .2, -W * .7, W * .4, W * 1.4); break;
+    case 'stop': g.fillRect(-W * .6, -W * .6, W * 1.2, W * 1.2); break;
+    case 'tap': g.beginPath(); g.arc(0, W * .25, W * .3, 0, TAU); g.fill(); for (let i = 1; i < 3; i++) { g.beginPath(); g.arc(0, W * .25, W * .3 + i * W * .3, Math.PI * 1.15, Math.PI * 1.85); g.stroke(); } break;
+    case 'bolt': g.beginPath(); g.moveTo(W * .2, -W); g.lineTo(-W * .55, W * .1); g.lineTo(-W * .02, W * .1); g.lineTo(-W * .2, W); g.lineTo(W * .55, -W * .15); g.lineTo(W * .05, -W * .15); g.closePath(); g.fill(); break;
+    case 'steps': for (let i = 0; i < 3; i++) { g.beginPath(); g.arc(-W * .75 + i * W * .75, W * .45 - i * W * .45, W * .2, 0, TAU); g.fill(); if (i < 2) arrow(-W * .52 + i * W * .75, W * .3 - i * W * .45, -W * .2 + i * W * .75, W * .1 - i * W * .45); } break;
+    case 'trash': g.strokeRect(-W * .55, -W * .45, W * 1.1, W * 1.3); g.beginPath(); g.moveTo(-W * .8, -W * .55); g.lineTo(W * .8, -W * .55); g.moveTo(-W * .2, -W * .75); g.lineTo(W * .2, -W * .75); g.moveTo(-W * .2, -W * .15); g.lineTo(-W * .2, W * .6); g.moveTo(W * .2, -W * .15); g.lineTo(W * .2, W * .6); g.stroke(); break;
+    case 'undo': case 'redo': { const d = name === 'undo' ? 1 : -1; g.beginPath(); g.arc(0, W * .15, W * .6, d > 0 ? Math.PI * 1.05 : -Math.PI * .05, d > 0 ? Math.PI * 2.1 : Math.PI * 1.1, d < 0); g.stroke();
+      const ax = -d * W * .62, ay = W * .1; g.beginPath(); g.moveTo(ax - d * W * .35, ay - W * .05); g.lineTo(ax + d * W * .05, ay + W * .4); g.lineTo(ax + d * W * .3, ay - W * .3); g.closePath(); g.fill(); break; }
+    case 'x': g.beginPath(); g.moveTo(-W * .6, -W * .6); g.lineTo(W * .6, W * .6); g.moveTo(W * .6, -W * .6); g.lineTo(-W * .6, W * .6); g.stroke(); break;
+    case 'check': poly([[-.7, 0], [-.2, .9], [.8, -1]]); break;
+    case 'eye': g.beginPath(); g.moveTo(-W, 0); g.quadraticCurveTo(0, -W * 1.05, W, 0); g.quadraticCurveTo(0, W * 1.05, -W, 0); g.stroke(); g.beginPath(); g.arc(0, 0, W * .32, 0, TAU); g.fill(); break;
+    case 'bubble': g.beginPath(); g.roundRect(-W, -W * .8, W * 2, W * 1.2, W * .25); g.stroke(); g.beginPath(); g.moveTo(-W * .3, W * .4); g.lineTo(0, W * .95); g.lineTo(W * .3, W * .4); g.stroke();
+      fn(u => Math.sin(u * TAU * 1.5), 40, -W * .7, W * .7, W * .3); break;
+    case 'glow': g.beginPath(); g.arc(0, 0, W * .3, 0, TAU); g.fill(); for (let i = 1; i < 3; i++) { g.globalAlpha = 1 - i * .3; g.beginPath(); g.arc(0, 0, W * (.3 + i * .3), 0, TAU); g.stroke(); } g.globalAlpha = 1; break;
+    case 'wire': g.beginPath(); g.moveTo(-W, -W * .4); g.bezierCurveTo(-W * .3, W * .9, W * .3, W * .9, W, -W * .4); g.stroke(); g.beginPath(); g.arc(-W * .1, W * .52, W * .24, 0, TAU); g.fill(); break;
+    case 'mr': g.beginPath(); g.roundRect(-W, -W * .5, W * 2, W, W * .45); g.stroke(); g.beginPath(); g.arc(-W * .45, 0, W * .2, 0, TAU); g.arc(W * .45, 0, W * .2, 0, TAU); g.fill();
+      g.strokeRect(-W * .6, W * .7, W * 1.2, W * .35); break;
+    case 'vr': g.beginPath(); g.roundRect(-W, -W * .5, W * 2, W, W * .45); g.fill(); for (const [x, y] of [[-.7, -1], [.6, -1.05], [.1, -.85]]) { g.beginPath(); g.arc(x * W, y * W, W * .1, 0, TAU); g.fill(); } break;
+    case 'case1': case 'case2': case 'case4': { const k = {case1: .35, case2: .6, case4: .95}[name]; g.strokeRect(-W * k, -W * k * .6, W * k * 2, W * k * 1.2); g.beginPath(); g.moveTo(-W * k, 0); g.lineTo(W * k, 0); g.stroke(); break; }
+    case 'here': g.strokeRect(-W, -W * .9, W * 1.1, W * .7); arrow(-W * .45, -W * .1, W * .55, W * .8); break;
+    case 'crown': g.beginPath(); g.moveTo(-W, W * .6); g.lineTo(-W, -W * .4); g.lineTo(-W * .5, W * .05); g.lineTo(0, -W * .7); g.lineTo(W * .5, W * .05); g.lineTo(W, -W * .4); g.lineTo(W, W * .6); g.closePath(); g.fill(); break;
+    case 'join': g.beginPath(); g.roundRect(-W * .7, -W, W * 1.4, W * 2, W * .2); g.stroke(); for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) { g.beginPath(); g.arc((c - 1) * W * .4, (r - 1) * W * .45 - W * .1, W * .1, 0, TAU); g.fill(); } break;
+    case 'door': g.strokeRect(-W * .6, -W, W * 1.1, W * 2); arrow(-W * .1, 0, W * 1.05, 0); break;
+    case 'head': g.beginPath(); g.roundRect(-W * .8, -W * .8, W * 1.6, W * 1.6, W * .2); g.fill(); g.fillStyle = '#000'; g.fillRect(-W * .62, -W * .25, W * 1.24, W * .38); break;
+    case 'heads': for (const [dx, k] of [[-.45, .75], [.45, .75]]) { g.beginPath(); g.roundRect(dx * W - W * .4 * k, -W * .75, W * .8 * k, W * .8 * k, W * .12); g.fill(); g.beginPath(); g.roundRect(dx * W - W * .45 * k, W * .15, W * .9 * k, W * .7, W * .3); g.fill(); } break;
+    case 'phone': g.beginPath(); g.roundRect(-W * .5, -W, W, W * 2, W * .18); g.stroke(); g.beginPath(); g.arc(0, W * .72, W * .1, 0, TAU); g.fill(); break;
+    case 'orbit': g.beginPath(); g.ellipse(0, 0, W, W * .45, 0, 0, TAU); g.stroke(); g.beginPath(); g.arc(0, 0, W * .28, 0, TAU); g.fill(); arrow(W * .2, W * .45, W * .7, W * .38); break;
+    case 'back': g.beginPath(); g.moveTo(-W, 0); g.lineTo(-W * .4, -W * .6); g.lineTo(W, -W * .6); g.lineTo(W, W * .6); g.lineTo(-W * .4, W * .6); g.closePath(); g.stroke(); break;
+    case 'skip': g.beginPath(); g.moveTo(-W * .8, -W * .6); g.lineTo(W * .2, 0); g.lineTo(-W * .8, W * .6); g.closePath(); g.fill(); g.fillRect(W * .35, -W * .6, W * .3, W * 1.2); break;
+    case 'plug': g.fillRect(-W * .25, -W, W * .5, W * .9); g.fillRect(-W * .1, -W * .1, W * .2, W * .5); g.beginPath(); g.moveTo(0, W * .4); g.quadraticCurveTo(0, W, W * .8, W); g.stroke(); break;
+    case 'hand': g.beginPath(); g.roundRect(-W * .7, -W * .1, W * 1.4, W * 1.1, W * .35); g.fill(); for (let i = 0; i < 4; i++) { g.beginPath(); g.roundRect(-W * .68 + i * W * .36, -W, W * .28, W * 1.1, W * .14); g.fill(); } break;
+    case 'menu': for (let i = -1; i <= 1; i++) g.fillRect(-W * .8, i * W * .5 - W * .12, W * 1.6, W * .24); break;
+  }
+  g.restore();
+}
+
+/* ============================== the case + modules ============================== */
+const rack = new THREE.Group(); scene.add(rack);
+rack.position.set(0, 1.08, 0); rack.rotation.x = -.22;
+const CTRLS = [];          // every jack / knob / button you can touch
+const knobObj = new Map(), btnObj = new Map(), jackPos = new Map();   // keys "m:p", "m:i:in"/"m:o:out"
+const MAT = {nut: new THREE.MeshStandardMaterial({color: '#cfd3da', metalness: .85, roughness: .3}), hole: new THREE.MeshBasicMaterial({color: '#050505'}),
+  knob: new THREE.MeshStandardMaterial({color: '#141418', roughness: .5}), white: new THREE.MeshStandardMaterial({color: '#ffffff', roughness: .4})};
+(function buildCase() {
+  const W = CASEW + .028, H = .2615 + .028, D = .075;
+  const body = new THREE.Mesh(new THREE.BoxGeometry(W, H, D), new THREE.MeshStandardMaterial({color: '#0c0c10', roughness: .8})); body.position.z = -D / 2 - .0004; rack.add(body);
+  const cheekM = new THREE.MeshStandardMaterial({color: '#FFD400', roughness: .55});
+  for (const s of [-1, 1]) { const ch = new THREE.Mesh(new THREE.BoxGeometry(.014, H + .004, D + .012), cheekM); ch.position.set(s * (W / 2 + .007 - .014), 0, -D / 2 + .004); rack.add(ch); }
+  const rail = new THREE.MeshStandardMaterial({color: '#9aa0aa', metalness: .8, roughness: .35});
+  for (const y of [.1325, .0002, -.1325]) { const r = new THREE.Mesh(new THREE.BoxGeometry(CASEW, .0038, .004), rail); r.position.set(0, y, -.0005); rack.add(r); }
+})();
+const ledMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(.0013, 10, 8), new THREE.MeshBasicMaterial({toneMapped: false}), NOUT);
+ledMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage); rack.add(ledMesh);
+const PX = 6;   // faceplate pixels per mm
+const SCREENS = [];
+function printJack(g, j, isOut, ink) {
+  const x = j.x * PX, y = j.y * PX, col = TY[j.t];
+  if (isOut) { g.fillStyle = col; g.beginPath(); g.roundRect(x - 6.4 * PX, y - 12.8 * PX, 12.8 * PX, 19.2 * PX, 2.2 * PX); g.fill(); g.lineWidth = .6 * PX; g.strokeStyle = '#000'; g.stroke();
+    glyph(g, j.g, j.gx != null ? j.gx * PX : x, j.gy != null ? j.gy * PX : y - 8.6 * PX, 3.6 * PX, '#000', .7 * PX); }
+  else { g.lineWidth = 1.1 * PX; g.strokeStyle = col; g.beginPath(); g.arc(x, y, 5.1 * PX, 0, TAU); g.stroke();
+    glyph(g, j.g, j.gx != null ? j.gx * PX : x, j.gy != null ? j.gy * PX : y - 9.2 * PX, (j.gx != null ? 4.2 : 3.4) * PX, ink, .75 * PX); }
+}
+function printKnob(g, p, ink) {
+  const x = p.x * PX, y = p.y * PX, R = (p.r + 1.8) * PX;
+  g.strokeStyle = ink; g.lineWidth = .45 * PX;
+  for (let i = 0; i <= 10; i++) { const a = .75 * Math.PI - i / 10 * 1.5 * Math.PI, dx = -Math.sin(a), dy = -Math.cos(a); g.beginPath(); g.moveTo(x + dx * R, y + dy * R); g.lineTo(x + dx * (R + (i % 5 ? .9 : 1.6) * PX), y + dy * (R + (i % 5 ? .9 : 1.6) * PX)); g.stroke(); }
+  if (p.e) { const s = Math.max(2.7, p.r * .44) * PX, rr = R + s * 1.05; glyph(g, p.e[0], x - .7071 * rr - s * .35, y + .7071 * rr + s * .15, s, ink, .7 * PX); glyph(g, p.e[1], x + .7071 * rr + s * .35, y + .7071 * rr + s * .15, s, ink, .7 * PX); }
+}
+for (const m of MODS) {
+  const d = m.d, wpx = Math.round(d.hp * 5.08 * PX), hpx = Math.round(128.5 * PX), F = canvasTex(wpx, hpx), g = F.g;
+  g.fillStyle = d.col; g.fillRect(0, 0, wpx, hpx);
+  g.fillStyle = 'rgba(0,0,0,.08)'; g.fillRect(0, 0, wpx, 4 * PX); g.fillRect(0, hpx - 4 * PX, wpx, 4 * PX);
+  for (const [sx, sy] of [[3.2, 2.4], [d.hp * 5.08 - 3.2, 126.1]]) { g.fillStyle = '#b8bcc4'; g.beginPath(); g.arc(sx * PX, sy * PX, 1.5 * PX, 0, TAU); g.fill(); g.strokeStyle = '#555'; g.lineWidth = .4 * PX; g.beginPath(); g.moveTo((sx - 1) * PX, sy * PX); g.lineTo((sx + 1) * PX, sy * PX); g.stroke(); }
+  if (d.icon) glyph(g, d.icon, wpx / 2, 8 * PX, 4.4 * PX, d.ink, .9 * PX);
+  if (d.screen) { const [sx, sy, sw, sh] = d.screen; g.fillStyle = '#000'; g.beginPath(); g.roundRect((sx - .8) * PX, (sy - .8) * PX, (sw + 1.6) * PX, (sh + 1.6) * PX, 2 * PX); g.fill(); }
+  d.params.forEach(p => { if (!p.btn) printKnob(g, p, d.ink); });
+  d.params.forEach(p => { if (p.btn && p.g) glyph(g, p.g, (p.x + 8.5) * PX, p.y * PX, 2.6 * PX, d.ink); });
+  d.ins.forEach(j => printJack(g, j, false, d.ink)); d.outs.forEach(j => printJack(g, j, true, d.ink));
+  if (m.type === 'seq') { g.fillStyle = d.ink; for (let i = 0; i < 8; i++) { g.beginPath(); g.arc((19 + i * 16.5) * PX, 39.5 * PX, .9 * PX, 0, TAU); g.fill(); } }
+  const plate = new THREE.Mesh(new THREE.BoxGeometry(m.w - .0003, ROWH, .0016), [MAT.knob, MAT.knob, MAT.knob, MAT.knob, new THREE.MeshStandardMaterial({map: F.t, roughness: .55}), MAT.knob]);
+  plate.position.set(m.x0 + m.w / 2, ROWTOP[m.row] - ROWH / 2, .0008); rack.add(plate);
+  // screen
+  if (d.screen) { const [sx, sy, sw, sh] = d.screen, S = canvasTex(Math.round(sw * 7), Math.round(sh * 7));
+    const sm = new THREE.Mesh(new THREE.PlaneGeometry(sw / 1000, sh / 1000), new THREE.MeshBasicMaterial({map: S.t, toneMapped: false}));
+    sm.position.copy(mm(m, sx + sw / 2, sy + sh / 2)).setZ(.00175); rack.add(sm); SCREENS.push({m, ...S, w: S.cv.width, h: S.cv.height}); }
+  // knobs + buttons
+  d.params.forEach((p, i) => {
+    const pos = mm(m, p.x, p.y).setZ(.0016), key = m.i + ':' + i;
+    if (p.btn) {
+      const b = new THREE.Mesh(new THREE.BoxGeometry(.0074, .0074, .0034), new THREE.MeshStandardMaterial({color: '#222', roughness: .4, emissive: '#000'}));
+      b.position.copy(pos).setZ(.0016 + .0017); rack.add(b); btnObj.set(key, b);
+      CTRLS.push({kind: 'btn', m: m.i, i, x: pos.x, y: pos.y, r: .0062, key});
+    } else {
+      const r = p.r / 1000, h = r > .007 ? .013 : .0095, grp = new THREE.Group(); grp.position.copy(pos);
+      const skirt = new THREE.Mesh(new THREE.CylinderGeometry(r * 1.18, r * 1.22, .0018, 28), MAT.knob); skirt.rotation.x = Math.PI / 2; skirt.position.z = .0009; grp.add(skirt);
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(r * .9, r, h, 28), MAT.knob); body.rotation.x = Math.PI / 2; body.position.z = h / 2; grp.add(body);
+      const cap = new THREE.Mesh(new THREE.CylinderGeometry(r * .78, r * .78, .0008, 28), new THREE.MeshStandardMaterial({color: d.col === '#16161C' ? '#FFD400' : d.col, roughness: .4})); cap.rotation.x = Math.PI / 2; cap.position.z = h + .0002; grp.add(cap);
+      const ind = new THREE.Mesh(new THREE.BoxGeometry(r * .2, r * .85, .0012), MAT.white); ind.position.set(0, r * .42, h + .0006); grp.add(ind);
+      const glowRing = new THREE.Mesh(new THREE.TorusGeometry(r * 1.45, .0007, 6, 40), new THREE.MeshBasicMaterial({color: '#ffffff', toneMapped: false, transparent: true, opacity: .9})); glowRing.position.z = .0012; glowRing.visible = false; grp.add(glowRing);
+      rack.add(grp); knobObj.set(key, {grp, glowRing, p});
+      CTRLS.push({kind: 'knob', m: m.i, i, x: pos.x, y: pos.y, r: r * 1.3 + .002, key});
+    }
+  });
+  // jacks
+  const addJack = (j, idx, out) => {
+    const pos = mm(m, j.x, j.y).setZ(.0016), grp = new THREE.Group(); grp.position.copy(pos);
+    const nut = new THREE.Mesh(new THREE.CylinderGeometry(.0042, .0042, .0018, 6), MAT.nut); nut.rotation.x = Math.PI / 2; nut.position.z = .0009; grp.add(nut);
+    const hole = new THREE.Mesh(new THREE.CircleGeometry(.0018, 16), MAT.hole); hole.position.z = .00185; grp.add(hole);
+    rack.add(grp); const key = m.i + ':' + idx + (out ? ':o' : ':i'); jackPos.set(key, pos);
+    CTRLS.push({kind: 'jack', out, m: m.i, i: idx, x: pos.x, y: pos.y, r: .0065, key, t: j.t});
+    if (out) { const o = m.ob + idx, mx = new THREE.Matrix4().makeTranslation(pos.x + .0052, pos.y + .0047, .0021); ledMesh.setMatrixAt(o, mx); ledMesh.setColorAt(o, new THREE.Color('#000')); }
+  };
+  d.ins.forEach((j, i) => addJack(j, i, false)); d.outs.forEach((j, i) => addJack(j, i, true));
+}
+ledMesh.instanceMatrix.needsUpdate = true;
+const ctrlByKey = new Map(CTRLS.map(c => [c.key, c]));
+
+function norm(p, v) { if (p.btn) return v; return p.exp ? Math.log(v / p.min) / Math.log(p.max / p.min) : (v - p.min) / (p.max - p.min); }
+function denorm(p, u) { u = clamp(u, 0, 1); let v = p.exp ? p.min * Math.pow(p.max / p.min, u) : p.min + (p.max - p.min) * u; if (p.step) v = Math.round(v / p.step) * p.step; return v; }
+function setParam(mi, i, v) {
+  const m = MODS[mi], p = m.d.params[i]; if (!p) return; m.pv[i] = v; const key = mi + ':' + i;
+  const k = knobObj.get(key); if (k) k.grp.rotation.z = .75 * Math.PI - norm(p, v) * 1.5 * Math.PI;
+  const b = btnObj.get(key); if (b) b.position.z = .0016 + (v > .5 ? .0011 : .0017);
+  if (node) node.port.postMessage({t: 'p', m: mi, i, v});
+  if (m.id === 'out' && p.id === 'space') applySpace();
+  if (m.id === 'clk') panelDirty = true;
+}
+MODS.forEach(m => m.pv.forEach((v, i) => setParam(m.i, i, v)));
+
+/* ============================== cables ============================== */
+const PLUG = {sleeve: new THREE.CylinderGeometry(.0021, .0021, .005, 12), boot: new THREE.CylinderGeometry(.0034, .0029, .013, 14), ring: new THREE.CylinderGeometry(.0036, .0036, .0016, 14)};
+const typeMat = {}; for (const t in TY) typeMat[t] = new THREE.MeshStandardMaterial({color: TY[t], roughness: .45});
+function makePlug(t) {
+  const g = new THREE.Group();
+  const sl = new THREE.Mesh(PLUG.sleeve, MAT.nut); sl.rotation.x = Math.PI / 2; sl.position.z = .0045; g.add(sl);
+  const bt = new THREE.Mesh(PLUG.boot, typeMat[t]); bt.rotation.x = Math.PI / 2; bt.position.z = .0135; g.add(bt);
+  const rg = new THREE.Mesh(PLUG.ring, MAT.knob); rg.rotation.x = Math.PI / 2; rg.position.z = .0073; g.add(rg);
+  return g;
+}
+const BEADS_PER = 18, BEADMAX = 96 * BEADS_PER;
+const beads = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 10, 8), new THREE.MeshBasicMaterial({toneMapped: false}), BEADMAX);
+beads.instanceMatrix.setUsage(THREE.DynamicDrawUsage); beads.count = 0; beads.frustumCulled = false; rack.add(beads);
+beads.setColorAt(0, new THREE.Color());
+const PLUGLEN = .0195, CABLE_R = .00165;
+function cableCurve(A, nA, B, nB) {
+  const d = A.distanceTo(B), a = A.clone().addScaledVector(nA, PLUGLEN), b = B.clone().addScaledVector(nB, PLUGLEN);
+  const a2 = a.clone().addScaledVector(nA, .012 + d * .05), b2 = b.clone().addScaledVector(nB, .012 + d * .05);
+  const mid = a.clone().add(b).multiplyScalar(.5); mid.z += .018 + d * .18; mid.y -= .01 + d * .32;
+  return new THREE.CatmullRomCurve3([a, a2, mid, b2, b], false, 'centripetal');
+}
+const ZN = new V3(0, 0, 1);
+function buildCableVisual(c, A, B, nB, t) {   // c: object holding mesh/plugs/curve
+  const curve = cableCurve(A, ZN, B, nB || ZN);
+  if (c.mesh) { c.mesh.geometry.dispose(); } else { c.mesh = new THREE.Mesh(undefined, typeMat[t]); c.mesh.frustumCulled = false; rack.add(c.mesh); c.pA = makePlug(t); c.pB = makePlug(t); rack.add(c.pA, c.pB); }
+  c.mesh.geometry = new THREE.TubeGeometry(curve, 44, CABLE_R, 7, false);
+  c.pA.position.copy(A); c.pB.position.copy(B); c.pB.quaternion.setFromUnitVectors(ZN, nB || ZN);
+  c.curve = curve; c.len = curve.getLength(); c.bp = [];
+  for (let k = 0; k < BEADS_PER; k++) c.bp.push(curve.getPointAt(.04 + .92 * k / (BEADS_PER - 1)));
+}
+function disposeCableVisual(c) { if (!c.mesh) return; c.mesh.geometry.dispose(); c.mesh.removeFromParent(); c.pA.removeFromParent(); c.pB.removeFromParent(); c.mesh = null; }
+function addCable(data) {
+  if (CABLES.has(data.id)) removeCable(data.id);
+  const kIn = data.ti[0] + ':' + data.ti[1]; const old = INOCC.get(kIn); if (old) removeCable(old);
+  const t = OUTTYPE[MODS[data.fo[0]].ob + data.fo[1]];
+  const c = {id: data.id, fo: data.fo.slice(), ti: data.ti.slice(), t};
+  buildCableVisual(c, jackPos.get(data.fo[0] + ':' + data.fo[1] + ':o'), jackPos.get(data.ti[0] + ':' + data.ti[1] + ':i'), ZN, t);
+  CABLES.set(c.id, c); INOCC.set(kIn, c.id);
+  if (node) node.port.postMessage({t: 'in', m: data.ti[0], i: data.ti[1], src: MODS[data.fo[0]].ob + data.fo[1]});
+  lessonCheck(c); panelDirty = true;
+}
+function removeCable(id) {
+  const c = CABLES.get(id); if (!c) return; disposeCableVisual(c); CABLES.delete(id);
+  const kIn = c.ti[0] + ':' + c.ti[1]; if (INOCC.get(kIn) === id) { INOCC.delete(kIn); if (node) node.port.postMessage({t: 'in', m: c.ti[0], i: c.ti[1], src: -1}); }
+  panelDirty = true;
+}
+const _c = new THREE.Color(), _m4 = new THREE.Matrix4(), _q = new THREE.Quaternion(), _s = new V3(), WHITE = new THREE.Color('#fff'), PURP = new THREE.Color('#B14DFF');
+let beadI = 0;
+function beadsFor(c, o, t) {   // plays the output's recent history down the cable: the input end shows the past
+  if (!c.bp || !S.pulses) return; const travel = .14 + c.len * 1.6, base = TY[t] || '#fff';
+  for (let k = 0; k < BEADS_PER && beadI < BEADMAX; k++) {
+    const u = k / (BEADS_PER - 1), v = o >= 0 ? histAt(o, u * travel) : 0; let sc, mix = 0, neg = false;
+    if (t === 'gate') { sc = v > .5 ? 2.5 : .55; mix = v > .5 ? .55 : 0; }
+    else if (t === 'audio') { sc = .6 + Math.min(1, v) * 1.7; mix = Math.min(1, v) * .35; }
+    else if (t === 'pitch') { sc = .85 + clamp(v / 2, 0, 1) * 1.4; mix = clamp(v / 2, 0, 1) * .4; }
+    else { sc = .7 + Math.min(1.4, Math.abs(v)) * 1.25; mix = Math.min(1, Math.abs(v)) * .5; neg = v < 0; }
+    _s.setScalar(CABLE_R * sc); _m4.compose(c.bp[k], _q.identity(), _s); beads.setMatrixAt(beadI, _m4);
+    _c.set(base).lerp(neg ? PURP : WHITE, mix); beads.setColorAt(beadI, _c); beadI++;
+  }
+}
+
+/* ============================== screens (live pictures of what each module does) ============================== */
+function trace(g, a, x, y, w, h, col, lo, hi, lw) {
+  if (!a || !a.length) return; g.strokeStyle = col; g.lineWidth = lw || 3; g.lineJoin = 'round'; g.beginPath();
+  const n = a.length; for (let i = 0; i < n; i++) { const px = x + i / (n - 1) * w, py = y + h - (clamp(a[i], lo - (hi - lo), hi + (hi - lo)) - lo) / (hi - lo) * h; i ? g.lineTo(px, py) : g.moveTo(px, py); } g.stroke();
+}
+function gridBg(g, w, h, hot) { g.fillStyle = '#000'; g.fillRect(0, 0, w, h); g.strokeStyle = 'rgba(255,255,255,.12)'; g.lineWidth = 1; for (let i = 1; i < 4; i++) { g.beginPath(); g.moveTo(i * w / 4, 0); g.lineTo(i * w / 4, h); g.stroke(); } g.beginPath(); g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.stroke();
+  if (hot) { g.strokeStyle = '#fff'; g.lineWidth = 5; g.strokeRect(2.5, 2.5, w - 5, h - 5); } }
+const firstPatched = (m, list) => { for (const i of list) if (cablesFromOut(m.i, i).length) return i; return list[0]; };
+const cablesFromOut = (mi, oi) => { const r = []; for (const c of CABLES.values()) if (c.fo[0] === mi && c.fo[1] === oi) r.push(c); return r; };
+function hotParam(mi) { for (const h of HOVERS) if (h && h.kind === 'knob' && h.m === mi) return h.i; return -1; }
+const DRAW = {
+  clk(g, w, h, m, hot) { gridBg(g, w, h, hot >= 0); const lane = h / 4;
+    for (let q = 0; q < 4; q++) { const o = m.ob + q, a = want(o, 'slow:6'); if (!a) continue; g.fillStyle = TY.gate;
+      const n = a.length; for (let i = 0; i < n; i++) if (a[i] > .5) g.fillRect(i / n * w, q * lane + lane * .2, w / n + .6, lane * .6); }
+    const run = exOf(m.i, 1) > .5, ph = exOf(m.i, 0); g.fillStyle = run && ph < .2 ? '#fff' : 'rgba(255,255,255,.15)'; g.beginPath(); g.arc(w - 12, 12, 8, 0, TAU); g.fill(); },
+  seq(g, w, h, m, hot) { gridBg(g, w, h, false); const len = Math.round(m.pv[16]), st = exOf(m.i, 0);
+    for (let i = 0; i < 8; i++) { const x = (19 + i * 16.5 - 8) / 136.4 * w, bw = w / 8 * .62, on = m.pv[8 + i] > .5, v = m.pv[i] / 24, bh = 8 + v * (h - 20);
+      g.globalAlpha = i < len ? 1 : .25; g.fillStyle = i === st ? '#fff' : on ? TY.pitch : '#555'; g.fillRect(x - bw / 2, h - 4 - bh, bw, bh);
+      if (hot === i) { g.strokeStyle = '#fff'; g.lineWidth = 4; g.strokeRect(x - bw / 2 - 4, h - 8 - bh, bw + 8, bh + 8); } }
+    g.globalAlpha = 1; },
+  lfo(g, w, h, m, hot) { gridBg(g, w, h, hot >= 0); const lane = h / 4;
+    for (let q = 0; q < 4; q++) { const a = want(m.ob + q, 'slow:5'); trace(g, a, 2, q * lane + 3, w - 14, lane - 6, cablesFromOut(m.i, q).length ? TY.cv : 'rgba(61,255,42,.45)', -1, 1, 2.5);
+      const v = SUM[m.ob + q]; g.fillStyle = TY.cv; g.beginPath(); g.arc(w - 7, q * lane + lane / 2 - v * (lane / 2 - 4), 4, 0, TAU); g.fill(); } },
+  env(g, w, h, m, hot) { gridBg(g, w, h, false); const [A, D, Sl, R] = m.pv, f = t => Math.sqrt(t / 4) * .3;
+    const xa = f(A), xd = f(D), xr = f(R), hold = Math.max(.08, 1 - xa - xd - xr - .04), seg = [xa, xd, hold, xr], X = [.02]; seg.forEach(s => X.push(X[X.length - 1] + s));
+    const Y = [0, 1, Sl, Sl, 0], P = (i) => [X[i] * w, h - 6 - Y[i] * (h - 14)];
+    for (let i = 0; i < 4; i++) { g.strokeStyle = hot === (i === 2 ? 2 : i === 3 ? 3 : i) ? '#fff' : TY.cv; g.lineWidth = hot === (i === 2 ? 2 : i === 3 ? 3 : i) ? 6 : 3; g.beginPath(); g.moveTo(...P(i)); g.lineTo(...P(i + 1)); g.stroke(); }
+    const stg = exOf(m.i, 0), v = exOf(m.i, 1); let dx;
+    if (stg === 1) dx = X[0] + xa * v; else if (stg === 2) dx = X[1] + xd * clamp((1 - v) / Math.max(.01, 1 - Sl), 0, 1); else if (stg === 3) dx = X[2] + hold * .5; else if (stg === 4) dx = X[3] + xr * clamp(1 - v / Math.max(.01, Sl || .01), 0, 1); else dx = X[4];
+    g.fillStyle = '#fff'; g.beginPath(); g.arc(dx * w, h - 6 - v * (h - 14), 6, 0, TAU); g.fill(); },
+  mix(g, w, h, m) { gridBg(g, w, h, false); const bw = w / 6;
+    for (let i = 0; i < 4; i++) { const s = srcOf(m.i, i), v = s >= 0 ? SUM[s] * m.pv[i] * m.pv[i] : 0; g.fillStyle = TY.audio; g.fillRect(bw * (i + .3), h - 4 - clamp(v, 0, 1) * (h - 8), bw * .7, clamp(v, 0, 1) * (h - 8)); }
+    const v = SUM[m.ob]; g.fillStyle = '#fff'; g.fillRect(bw * 4.6, h - 4 - clamp(v, 0, 1) * (h - 8), bw * 1.1, clamp(v, 0, 1) * (h - 8)); },
+  vco(g, w, h, m, hot) { gridBg(g, w, h, hot === 3); const oi = firstPatched(m, [2, 0, 1, 3]), o = m.ob + oi; trace(g, triggered(want(o, 'fast'), o), 4, 6, w - 30, h - 12, TY.audio, -1.1, 1.1, 3);
+    const f = exOf(m.i, 0) || 130.8, u = clamp((Math.log2(f / 32.7)) / 7, 0, 1); g.fillStyle = hot === 0 || hot === 1 ? '#fff' : '#333'; g.fillRect(w - 18, 4, 12, h - 8);
+    for (let k = 0; k <= 7; k++) { g.fillStyle = '#777'; g.fillRect(w - 18, h - 4 - k / 7 * (h - 8), 12, 1.5); }
+    g.fillStyle = TY.pitch; g.fillRect(w - 22, h - 4 - u * (h - 8) - 3, 20, 6); },
+  vcf(g, w, h, m, hot) { gridBg(g, w, h, false); const fc = exOf(m.i, 0) || m.pv[0], k = 2 - 1.96 * m.pv[1], oi = firstPatched(m, [0, 1, 2]), kind = ['lp', 'bp', 'hp'][oi], top = h * .55;
+    const fx = f => clamp(Math.log10(f / 20) / 3, 0, 1) * w;
+    if (hot === 2) { const amt = m.pv[2]; g.fillStyle = 'rgba(255,255,255,.18)'; const a = fx(m.pv[0]), b = fx(m.pv[0] * Math.pow(2, amt * 5)); g.fillRect(Math.min(a, b), 0, Math.abs(b - a) + 2, top); }
+    g.strokeStyle = hot === 1 ? '#fff' : TY.audio; g.lineWidth = hot === 1 ? 5 : 3; g.beginPath();
+    for (let i = 0; i <= 80; i++) { const f = 20 * Math.pow(1000, i / 80), r = f / fc, den = Math.sqrt((1 - r * r) ** 2 + (k * r) ** 2), mg = kind === 'lp' ? 1 / den : kind === 'hp' ? r * r / den : k * r / den, y = top - 4 - clamp(mg, 0, 3) / 3 * (top - 8); i ? g.lineTo(i / 80 * w, y) : g.moveTo(0, y); } g.stroke();
+    g.strokeStyle = hot === 0 ? '#fff' : '#FFE100'; g.lineWidth = hot === 0 ? 5 : 2; g.beginPath(); g.moveTo(fx(fc), 0); g.lineTo(fx(fc), top); g.stroke();
+    const si = srcOf(m.i, 0); if (si >= 0) { const a = triggered(want(si, 'fast'), si); trace(g, a, 2, top + 2, w - 4, h - top - 4, 'rgba(255,255,255,.45)', -1.2, 1.2, 2); }
+    const oo = m.ob + oi; trace(g, triggered(want(oo, 'fast'), oo), 2, top + 2, w - 4, h - top - 4, '#00C8FF', -1.2, 1.2, 3); },
+  vca(g, w, h, m, hot) { gridBg(g, w, h, hot >= 0); const si = srcOf(m.i, 0), gn = exOf(m.i, 0);
+    if (si >= 0) trace(g, want(si, 'slow:3'), 2, 4, w - 20, h - 8, 'rgba(255,255,255,.4)', -1.1, 1.1, 2);
+    trace(g, want(m.ob, 'slow:3'), 2, 4, w - 20, h - 8, TY.audio, -1.1, 1.1, 3);
+    g.fillStyle = TY.cv; g.fillRect(w - 13, h - 4 - clamp(gn, 0, 1) * (h - 8), 9, clamp(gn, 0, 1) * (h - 8)); },
+  scope(g, w, h, m) { gridBg(g, w, h, false); const dur = .005 * Math.pow(2, m.pv[0] * 9.6), smp = dur * (ctx ? ctx.sampleRate : 48000), gain = .25 * Math.pow(16, m.pv[1]);
+    for (let ch = 0; ch < 2; ch++) { const s = srcOf(m.i, ch); if (s < 0) continue; const t = OUTTYPE[s], col = ch ? '#ffffff' : TY[t];
+      let a; if (smp / 256 <= 16) { const dec = clamp(Math.round(smp / 256), 1, 16), key = s + 'f' + dec; if (!WATCH.some(x => x.key === key)) WATCH.push({key, o: s, n: 512, dec, slow: false}); a = WIN.get(key);
+        if (a) { const tr = WIN.get(srcOf(m.i, 0) + 'f' + dec) || a; let st = 0; for (let i = 1; i < 256; i++) if (tr[i - 1] < 0 && tr[i] >= 0) { st = i; break; } a = a.subarray(st, st + 256); } }
+      else a = want(s, 'slow:' + clamp(Math.round(smp / 64 / 256), 1, 16));
+      const lo = t === 'pitch' ? -.5 : t === 'gate' || (t === 'cv' && false) ? -.2 : -1.2, hi = t === 'pitch' ? 2.5 : t === 'gate' ? 1.4 : 1.2, c = (lo + hi) / 2, r = (hi - lo) / 2 / gain;
+      trace(g, a, 2, 4, w - 4, h - 8, col, c - r, c + r, ch ? 2.5 : 3.5); } },
+  out(g, w, h, m) { g.fillStyle = '#000'; g.fillRect(0, 0, w, h); const vol = m.pv[0] * m.pv[0];
+    for (let ch = 0; ch < 2; ch++) { let s = srcOf(m.i, ch); if (s < 0) s = srcOf(m.i, 1 - ch); const v = s >= 0 ? clamp(SUM[s] * vol, 0, 1) : 0;
+      for (let k = 0; k < 12; k++) { g.fillStyle = k / 12 < v ? (k > 9 ? '#FF2A2A' : k > 7 ? '#FFE100' : '#3DFF2A') : '#1a1a1a'; g.fillRect(8 + ch * (w / 2 + 2), h - 8 - (k + 1) * (h - 14) / 12, w / 2 - 18, (h - 14) / 12 - 3); } } }
+};
+let screenFlip = 0;
+function updateScreens() {
+  screenFlip ^= 1;
+  SCREENS.forEach((s, k) => { const fnc = DRAW[s.m.type]; if (!fnc) return; const hot = hotParam(s.m.i);
+    if ((k & 1) === screenFlip || hot >= 0) { fnc(s.g, s.w, s.h, s.m, hot); s.t.needsUpdate = true; } });
+}
+
+/* ============================== peek bubbles (live signal at any jack) ============================== */
+function makeBubble(w, h) { const B = canvasTex(w, h); const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, h / w), new THREE.MeshBasicMaterial({map: B.t, toneMapped: false, transparent: true, depthTest: false}));
+  mesh.renderOrder = 40; mesh.visible = false; scene.add(mesh); return {...B, mesh, w, h}; }
+function drawSignal(B, o, empty) {
+  const g = B.g, w = B.w, h = B.h; g.clearRect(0, 0, w, h);
+  const t = o >= 0 ? OUTTYPE[o] : 'any', col = TY[t];
+  g.fillStyle = '#000'; g.beginPath(); g.roundRect(4, 4, w - 8, h - 8, 18); g.fill(); g.lineWidth = 7; g.strokeStyle = col; g.stroke();
+  if (o < 0) { g.setLineDash([12, 10]); g.strokeStyle = '#666'; g.lineWidth = 4; g.beginPath(); g.moveTo(24, h / 2); g.lineTo(w - 24, h / 2); g.stroke(); g.setLineDash([]); B.t.needsUpdate = true; return; }
+  let a, lo = -1.15, hi = 1.15;
+  if (t === 'audio') a = triggered(want(o, 'fast'), o); else { a = want(o, 'slow:4'); if (t === 'gate') { lo = -.2; hi = 1.3; } else if (t === 'pitch') { lo = -.3; hi = 2.3; } }
+  trace(g, a, 18, 16, w - 36, h - 32, col, lo, hi, 5); B.t.needsUpdate = true;
+}
+const peek = makeBubble(320, 192);
+const EXPL = []; for (let i = 0; i < 24; i++) EXPL.push(makeBubble(256, 140));
+const _w = new V3(), _w2 = new V3();
+function placeBubble(B, localPos, worldW, lift) {
+  rack.localToWorld(_w.copy(localPos)); const sc = rack.scale.x;
+  _w2.set(0, 1, 0).multiplyScalar(lift * Math.sqrt(sc)); B.mesh.position.copy(_w).add(_w2);
+  B.mesh.scale.setScalar(worldW * Math.sqrt(sc)); B.mesh.lookAt(camera.getWorldPosition(_w2)); B.mesh.visible = true;
+}
+
+/* ============================== step-by-step builds (ghost cables show the next plug) ============================== */
+const LESSON = {on: false, pi: -1, step: 0, list: [], ghost: {}, plug: null, t: 0};
+const ghostMat = new THREE.MeshBasicMaterial({color: '#fff', transparent: true, opacity: .6, depthWrite: false, toneMapped: false});
+const ghostRingG = new THREE.TorusGeometry(.0085, .0013, 8, 40);
+const ghostRings = [new THREE.Mesh(ghostRingG, ghostMat.clone()), new THREE.Mesh(ghostRingG, ghostMat.clone())]; ghostRings.forEach(r => { r.visible = false; rack.add(r); });
+function lessonStart(pi) { act(presetOps(pi, false)); LESSON.on = true; LESSON.pi = pi; LESSON.step = 0; LESSON.list = presetCables(pi); lessonShow(); panelDirty = true; tick(1500); }
+function lessonStop() { LESSON.on = false; disposeCableVisual(LESSON.ghost); ghostRings.forEach(r => r.visible = false); if (LESSON.plug) LESSON.plug.visible = false; panelDirty = true; }
+function lessonShow() {
+  disposeCableVisual(LESSON.ghost); LESSON.ghost = {};
+  // skip any cables that are already in place
+  while (LESSON.step < LESSON.list.length && [...CABLES.values()].some(c => sameCable(c, LESSON.list[LESSON.step]))) LESSON.step++;
+  if (LESSON.step >= LESSON.list.length) { lessonStop(); tick(1600, .12, .14); setTimeout(() => tick(2100, .2, .14), 120); return; }
+  const L = LESSON.list[LESSON.step], A = jackPos.get(L.fo[0] + ':' + L.fo[1] + ':o'), B = jackPos.get(L.ti[0] + ':' + L.ti[1] + ':i'), t = OUTTYPE[MODS[L.fo[0]].ob + L.fo[1]];
+  buildCableVisual(LESSON.ghost, A, B, ZN, t); LESSON.ghost.mesh.material = ghostMat; LESSON.ghost.pA.visible = LESSON.ghost.pB.visible = false; ghostMat.color.set(TY[t]);
+  ghostRings[0].position.copy(A).setZ(.003); ghostRings[1].position.copy(B).setZ(.003); ghostRings.forEach(r => { r.visible = true; r.material.color.set(TY[t]); });
+  if (!LESSON.plug) { LESSON.plug = makePlug('any'); LESSON.plug.traverse(o => { if (o.material) { o.material = ghostMat; } }); rack.add(LESSON.plug); }
+  LESSON.plug.visible = true; LESSON.t = 0; panelDirty = true;
+}
+const sameCable = (c, L) => c.fo[0] === L.fo[0] && c.fo[1] === L.fo[1] && c.ti[0] === L.ti[0] && c.ti[1] === L.ti[1];
+function lessonCheck(c) { if (LESSON.on && LESSON.list[LESSON.step] && sameCable(c, LESSON.list[LESSON.step])) { LESSON.step++; setTimeout(lessonShow, 0); tick(1700, .08, .12); } }
+function lessonTick(dt) {
+  if (!LESSON.on || !LESSON.ghost.curve) return; LESSON.t = (LESSON.t + dt / 1.6) % 1; const u = LESSON.t;
+  LESSON.plug.position.copy(LESSON.ghost.curve.getPointAt(u)); const tg = LESSON.ghost.curve.getTangentAt(u); LESSON.plug.quaternion.setFromUnitVectors(ZN, tg.negate());
+  const pulse = .5 + .5 * Math.sin(performance.now() / 160); ghostMat.opacity = .35 + pulse * .5; ghostRings.forEach((r, i) => { r.scale.setScalar(1 + .25 * Math.sin(performance.now() / 160 + i * 1.5)); });
+}
+
+/* ============================== menu panel (canvas, shared by XR + phone + desktop) ============================== */
+const PW = 900, PH = 640, RAIL = 112;
+const pcv = document.createElement('canvas'); pcv.width = PW; pcv.height = PH; const pg = pcv.getContext('2d'); $('#panelWrap').appendChild(pcv);
+const ptex = new THREE.CanvasTexture(pcv); ptex.colorSpace = THREE.SRGBColorSpace;
+const PANEL_W = .30;
+const panelMesh = new THREE.Mesh(new THREE.PlaneGeometry(PANEL_W, PANEL_W * PH / PW), new THREE.MeshBasicMaterial({map: ptex, toneMapped: false, transparent: true}));
+panelMesh.renderOrder = 30; panelMesh.visible = false; scene.add(panelMesh);
+const TABS = [{id: 'play', icon: 'play', col: '#FFD400'}, {id: 'patch', icon: 'wire', col: '#FF2E3E'}, {id: 'see', icon: 'eye', col: '#00C8FF'}, {id: 'space', icon: 'mr', col: '#16C60C'}, {id: 'players', icon: 'heads', col: '#FF3DA5'}];
+const S = Object.assign({tab: 'play', bubbles: false, glow: true, pulses: true, size: 1, sel: 2, shut: false}, (() => { try { return JSON.parse(localStorage.getItem('jackpot-xr-ui') || '{}'); } catch (e) { return {}; } })());
+const saveUI = () => { try { localStorage.setItem('jackpot-xr-ui', JSON.stringify({bubbles: S.bubbles, glow: S.glow, pulses: S.pulses, sel: S.sel})); } catch (e) {} };
+let hits = [], hoverPt = null, slideHit = null;
+function btn(x, y, w, h, fn, opt = {}) {
+  const hv = hoverPt && hoverPt[0] >= x && hoverPt[0] <= x + w && hoverPt[1] >= y && hoverPt[1] <= y + h;
+  pg.fillStyle = opt.on ? (opt.col || '#FFD400') : hv ? '#2c2c3a' : '#1c1c26'; pg.beginPath(); pg.roundRect(x, y, w, h, 18); pg.fill();
+  pg.lineWidth = 5; pg.strokeStyle = opt.on ? '#000' : (opt.col || '#444'); pg.stroke();
+  if (opt.icon) glyph(pg, opt.icon, x + w / 2, y + h / 2, opt.s || Math.min(w, h) * .3, opt.on ? '#000' : (opt.ic || '#fff'), opt.lw || 6);
+  if (opt.text != null) { pg.font = `${opt.fs || 40}px ${BUNGEE}`; pg.fillStyle = opt.on ? '#000' : '#fff'; pg.textAlign = 'center'; pg.textBaseline = 'middle'; pg.fillText(opt.text, x + w / 2, y + h / 2 + 3); }
+  if (fn) hits.push({x, y, w, h, fn});
+}
+function miniChain(x, y, w, h, chain, on) {
+  const n = chain.length, cw = Math.min(54, (w - 20) / n - 10), gap = (w - n * cw) / (n + 1);
+  chain.forEach((t, i) => { const cx = x + gap + i * (cw + gap), cy = y + h / 2 - cw / 2, d = DEFS[t];
+    if (i) { pg.strokeStyle = on ? '#000' : '#fff'; pg.lineWidth = 4; pg.beginPath(); pg.moveTo(cx - gap + 4, cy + cw / 2); pg.lineTo(cx - 4, cy + cw / 2); pg.stroke(); }
+    pg.fillStyle = d.col; pg.beginPath(); pg.roundRect(cx, cy, cw, cw, 9); pg.fill(); pg.strokeStyle = '#000'; pg.lineWidth = 3; pg.stroke(); glyph(pg, d.icon, cx + cw / 2, cy + cw / 2, cw * .3, d.ink, 3.5); });
+}
+function drawPanel() {
+  hits = []; pg.clearRect(0, 0, PW, PH);
+  pg.fillStyle = '#101018'; pg.beginPath(); pg.roundRect(0, 0, PW, PH, 30); pg.fill();
+  pg.fillStyle = '#000'; pg.beginPath(); pg.roundRect(0, 0, RAIL, PH, [30, 0, 0, 30]); pg.fill();
+  TABS.forEach((t, i) => btn(10, 14 + i * 122, RAIL - 20, 108, () => { if (S.tab === t.id && !renderer.xr.isPresenting) { S.shut = !S.shut; $('#panelWrap').classList.toggle('shut', S.shut); } else { S.tab = t.id; S.shut = false; $('#panelWrap').classList.remove('shut'); } }, {icon: t.icon, on: S.tab === t.id, col: t.col, ic: t.col, s: 26}));
+  const X = RAIL + 24, CWD = PW - X - 24;
+  const clk = MODS[MID.clk], bpm = clk.pv[0], running = clk.pv[1] > .5, ph = exOf(MID.clk, 0);
+  if (S.tab === 'play') {
+    btn(X, 24, 250, 250, () => act({k: 'p', m: MID.clk, i: 1, v: running ? 0 : 1}), {icon: running ? 'pause' : 'play', s: 80, on: true, col: running ? '#FFD400' : '#16C60C'});
+    pg.fillStyle = running && ph < .18 ? '#fff' : '#26263a'; pg.beginPath(); pg.arc(X + 330, 80, 36, 0, TAU); pg.fill();
+    glyph(pg, 'p4', X + 470, 80, 70, running ? TY.gate : '#444', 8);
+    btn(X + 290, 160, 110, 110, () => setBpmAct(bpm - (bpm > 60 ? 5 : 1)), {icon: 'minus', s: 30});
+    pg.font = `76px ${BUNGEE}`; pg.fillStyle = '#FFD400'; pg.textAlign = 'center'; pg.textBaseline = 'middle'; pg.fillText(String(Math.round(bpm)), X + 510, 222);
+    btn(X + 620, 160, 110, 110, () => setBpmAct(bpm + 5), {icon: 'plus', s: 30});
+    btn(X, 310, 250, 130, tapTempo, {icon: 'tap', s: 46, col: '#00C8FF', ic: '#00C8FF'});
+    slider(X + 290, 330, CWD - 290, 90, MID.out, 0, 'volLo', 'volHi');
+    btn(X, 470, 180, 140, undo, {icon: 'undo', s: 40, ic: '#FFD400', col: '#FFD400'}); btn(X + 200, 470, 180, 140, redo, {icon: 'redo', s: 40, ic: '#FFD400', col: '#FFD400'});
+    btn(X + 400, 470, 180, 140, () => act(presetOps(S.sel, true)), {icon: 'bolt', s: 44, ic: '#FF6A00', col: '#FF6A00'});
+  } else if (S.tab === 'patch') {
+    PRESETS.forEach((P, i) => { const cx = X + (i % 3) * (CWD / 3), cy = 22 + Math.floor(i / 3) * 150, w = CWD / 3 - 16, on = S.sel === i;
+      pg.fillStyle = on ? '#FFD400' : '#1c1c26'; pg.beginPath(); pg.roundRect(cx, cy, w, 132, 18); pg.fill(); pg.lineWidth = 5; pg.strokeStyle = on ? '#000' : '#444'; pg.stroke();
+      miniChain(cx, cy, w, 132, P.chain, on); hits.push({x: cx, y: cy, w, h: 132, fn: () => { S.sel = i; saveUI(); }}); });
+    btn(X, 340, CWD / 2 - 10, 130, () => { lessonStop(); act(presetOps(S.sel, true)); tick(1400); }, {icon: 'bolt', s: 50, col: '#FF6A00', ic: '#FF6A00'});
+    btn(X + CWD / 2 + 10, 340, CWD / 2 - 10, 130, () => lessonStart(S.sel), {icon: 'steps', s: 50, col: '#16C60C', ic: '#16C60C', on: LESSON.on && LESSON.pi === S.sel});
+    if (LESSON.on) { const n = LESSON.list.length; for (let i = 0; i < n; i++) { pg.fillStyle = i < LESSON.step ? '#16C60C' : i === LESSON.step ? '#fff' : '#333'; pg.beginPath(); pg.arc(X + 20 + i * (CWD - 200) / Math.max(1, n - 1), 500, 13, 0, TAU); pg.fill(); }
+      btn(X + CWD - 150, 470, 70, 60, () => { const L = LESSON.list[LESSON.step]; if (L) act({k: 'c+', c: {id: newId(), fo: L.fo, ti: L.ti}}); }, {icon: 'skip', s: 18});
+      btn(X + CWD - 70, 470, 70, 60, lessonStop, {icon: 'stop', s: 16}); }
+    btn(X, 550, 160, 76, () => { lessonStop(); act({k: 'b', ops: [...CABLES.keys()].map(id => ({k: 'c-', id}))}); }, {icon: 'trash', s: 26, col: '#FF2E3E', ic: '#FF2E3E'});
+    btn(X + 180, 550, 160, 76, undo, {icon: 'undo', s: 26}); btn(X + 360, 550, 160, 76, redo, {icon: 'redo', s: 26});
+  } else if (S.tab === 'see') {
+    const tg = [['bubbles', 'bubble'], ['glow', 'glow'], ['pulses', 'wire']];
+    tg.forEach(([k, ic], i) => btn(X + i * (CWD / 3), 24, CWD / 3 - 16, 170, () => { S[k] = !S[k]; saveUI(); }, {icon: ic, s: 46, on: S[k], col: '#00C8FF'}));
+    [['audio', 'sine'], ['pitch', 'pitch'], ['gate', 'p4'], ['cv', 'env']].forEach(([t, ic], i) => { const y = 230 + i * 100;
+      pg.strokeStyle = TY[t]; pg.lineWidth = 20; pg.lineCap = 'round'; pg.beginPath(); pg.moveTo(X + 30, y + 40); pg.bezierCurveTo(X + 160, y + 90, X + 260, y - 10, X + 400, y + 40); pg.stroke();
+      for (let k = 0; k < 3; k++) { const u = ((performance.now() / 900 + k / 3) % 1), bx = X + 30 + u * 370; pg.fillStyle = '#fff'; pg.beginPath(); pg.arc(bx, y + 40 + Math.sin(u * Math.PI * 2) * 6, 12, 0, TAU); pg.fill(); }
+      pg.fillStyle = '#000'; pg.beginPath(); pg.roundRect(X + 440, y, 260, 82, 14); pg.fill(); pg.lineWidth = 5; pg.strokeStyle = TY[t]; pg.stroke(); glyph(pg, ic, X + 570, y + 41, 60, TY[t], 6); });
+  } else if (S.tab === 'space') {
+    btn(X, 24, CWD / 2 - 10, 170, () => setPass(true), {icon: 'mr', s: 54, on: passthrough, col: '#00C8FF'});
+    btn(X + CWD / 2 + 10, 24, CWD / 2 - 10, 170, () => setPass(false), {icon: 'vr', s: 54, on: !passthrough, col: '#FF3DA5'});
+    [1, 2, 4].forEach((k, i) => btn(X + i * (CWD / 3), 230, CWD / 3 - 16, 170, () => setSize(k), {icon: 'case' + k, s: 60, on: Math.abs(rack.scale.x - k) < .01, col: '#16C60C'}));
+    btn(X, 440, CWD, 170, bringHere, {icon: 'here', s: 56, col: '#FFD400', ic: '#FFD400'});
+  } else if (S.tab === 'players') drawPlayers(X, CWD);
+  ptex.needsUpdate = true; panelDirty = false;
+}
+function slider(x, y, w, h, mi, pi, g0, g1) {
+  const m = MODS[mi], p = m.d.params[pi], u = norm(p, m.pv[pi]);
+  pg.fillStyle = '#1c1c26'; pg.beginPath(); pg.roundRect(x, y, w, h, 20); pg.fill();
+  glyph(pg, g0, x + 46, y + h / 2, 22, '#fff', 4); glyph(pg, g1, x + w - 46, y + h / 2, 26, '#fff', 4);
+  const tx = x + 90, tw = w - 180; pg.fillStyle = '#333'; pg.fillRect(tx, y + h / 2 - 8, tw, 16); pg.fillStyle = '#FFD400'; pg.fillRect(tx, y + h / 2 - 8, tw * u, 16);
+  pg.beginPath(); pg.arc(tx + tw * u, y + h / 2, 26, 0, TAU); pg.fill(); pg.lineWidth = 5; pg.strokeStyle = '#000'; pg.stroke();
+  hits.push({x: tx - 20, y, w: tw + 40, h, slide: {tx, tw, mi, pi}});
+}
+function setBpmAct(v) { act({k: 'p', m: MID.clk, i: 0, v: clamp(Math.round(v), 40, 240)}); }
+let taps = [];
+function tapTempo() { const n = performance.now(); taps = taps.filter(t => n - t < 2500); taps.push(n); tick(1500, .03); if (taps.length >= 3) { const d = (taps[taps.length - 1] - taps[0]) / (taps.length - 1); setBpmAct(60000 / d); } }
+function panelDown(px, py) {
+  for (let i = hits.length - 1; i >= 0; i--) { const h = hits[i]; if (px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h) {
+    unlock(); if (h.slide) { slideHit = {...h.slide, start: MODS[h.slide.mi].pv[h.slide.pi]}; panelMove(px, py); } else { h.fn(); tick(1100, .03, .06); } panelDirty = true; return true; } }
+  return false;
+}
+function panelMove(px, py) { hoverPt = [px, py]; if (slideHit) { const m = MODS[slideHit.mi], p = m.d.params[slideHit.pi]; const v = denorm(p, (px - slideHit.tx) / slideHit.tw); run({k: 'p', m: slideHit.mi, i: slideHit.pi, v}); } panelDirty = true; }
+function panelUp() { if (slideHit) { UNDO.push({k: 'p', m: slideHit.mi, i: slideHit.pi, v: slideHit.start}); REDO = []; slideHit = null; } panelDirty = true; }
+// DOM panel (phone + desktop)
+const pxy = e => { const r = pcv.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * PW, (e.clientY - r.top) / r.height * PH]; };
+pcv.addEventListener('pointerdown', e => { e.preventDefault(); pcv.setPointerCapture(e.pointerId); panelDown(...pxy(e)); });
+pcv.addEventListener('pointermove', e => panelMove(...pxy(e)));
+pcv.addEventListener('pointerup', () => panelUp());
+pcv.addEventListener('pointerleave', () => { hoverPt = null; panelDirty = true; });
+
+/* ============================== patching gestures (shared by XR controllers, mouse and touch) ============================== */
+const HOVERS = [null, null, null];   // [left, right, mouse]
+const ptrs = [];
+function nearestCtrl(lx, ly, filter, scale) {
+  let best = null, bd = 1e9; const minR = .012 / scale;
+  for (const c of CTRLS) { if (filter && !filter(c)) continue; const d = Math.hypot(c.x - lx, c.y - ly), r = Math.max(c.r, minR); if (d < r && d < bd) { bd = d; best = c; } }
+  return best;
+}
+function dragFilter(P) { if (!P.drag) return null; const fx = P.drag.fixed; return c => c.kind === 'jack' && c.out !== fx.out; }
+function pDown(P, t) {
+  if (!t) return false; unlock();
+  if (t.kind === 'jack') {
+    if (t.out) P.drag = {fixed: {out: true, m: t.m, i: t.i}, tx: [], t: t.t};
+    else { const id = INOCC.get(t.m + ':' + t.i);
+      if (id) { const c = CABLES.get(id); P.drag = {fixed: {out: true, m: c.fo[0], i: c.fo[1]}, tx: [run({k: 'c-', id})], t: c.t}; tick(500, .05, .1); }
+      else P.drag = {fixed: {out: false, m: t.m, i: t.i}, tx: [], t: t.t}; }
+    P.dragVis = {}; buzz(P, .4, 20); tick(900, .03, .08); return true;
+  }
+  if (t.kind === 'knob') { const p = MODS[t.m].d.params[t.i]; P.knob = {t, start: MODS[t.m].pv[t.i], u0: norm(p, MODS[t.m].pv[t.i]), ref: P.knobRef(), lastSend: 0}; buzz(P, .2, 10); return true; }
+  if (t.kind === 'btn') { act({k: 'p', m: t.m, i: t.i, v: MODS[t.m].pv[t.i] > .5 ? 0 : 1}); buzz(P, .5, 15); tick(1300, .03, .08); return true; }
+  return false;
+}
+function pMoveKnob(P) {
+  const K = P.knob; if (!K) return; const p = MODS[K.t.m].d.params[K.t.i], du = P.knobDelta(K.ref);
+  const v = denorm(p, K.u0 + du); if (v !== MODS[K.t.m].pv[K.t.i]) { exec({k: 'p', m: K.t.m, i: K.t.i, v}); const n = performance.now(); if (n - K.lastSend > 60) { netOp({k: 'p', m: K.t.m, i: K.t.i, v}); K.lastSend = n; } }
+}
+function pUp(P, t) {
+  if (P.knob) { const K = P.knob, v = MODS[K.t.m].pv[K.t.i]; netOp({k: 'p', m: K.t.m, i: K.t.i, v}); if (v !== K.start) { UNDO.push({k: 'p', m: K.t.m, i: K.t.i, v: K.start}); REDO = []; dirty(); } P.knob = null; return; }
+  if (!P.drag) return; const D = P.drag; disposeCableVisual(P.dragVis); P.dragVis = null; P.drag = null;
+  if (t && t.kind === 'jack' && t.out !== D.fixed.out) {
+    const fo = D.fixed.out ? [D.fixed.m, D.fixed.i] : [t.m, t.i], ti = D.fixed.out ? [t.m, t.i] : [D.fixed.m, D.fixed.i];
+    D.tx.push(run({k: 'c+', c: {id: newId(), fo, ti}})); tick(1500, .04, .12); buzz(P, .8, 40);
+  } else if (D.tx.length) tick(350, .08, .1);
+  if (D.tx.length) { UNDO.push({k: 'b', ops: D.tx.reverse()}); REDO = []; }
+  panelDirty = true;
+}
+function deleteAt(t) {
+  if (!t || t.kind !== 'jack') return false;
+  const ids = t.out ? cablesFromOut(t.m, t.i).map(c => c.id) : [INOCC.get(t.m + ':' + t.i)].filter(Boolean);
+  if (!ids.length) return false; act({k: 'b', ops: ids.map(id => ({k: 'c-', id}))}); tick(350, .08, .12); return true;
+}
+function showDrag(P, freeLocal, t) {
+  const D = P.drag; if (!D) return; const fixedPos = jackPos.get(D.fixed.m + ':' + D.fixed.i + (D.fixed.out ? ':o' : ':i'));
+  let B, nB; if (t) { B = jackPos.get(t.key); nB = ZN; } else { B = freeLocal; nB = freeLocal.clone().sub(fixedPos).setZ(0).normalize().multiplyScalar(-.3).add(new V3(0, 0, 1)).normalize(); }
+  if (D.fixed.out) buildCableVisual(P.dragVis, fixedPos, B, nB, D.t); else buildCableVisual(P.dragVis, B, fixedPos, ZN, D.t);
+  if (!D.fixed.out && !t) P.dragVis.pA.quaternion.setFromUnitVectors(ZN, nB); P.dragSig = D.fixed.out ? MODS[D.fixed.m].ob + D.fixed.i : -1;
+}
+const glowMesh = new THREE.InstancedMesh(new THREE.TorusGeometry(.0068, .0011, 6, 32), new THREE.MeshBasicMaterial({toneMapped: false, transparent: true, opacity: .9}), 64);
+glowMesh.count = 0; glowMesh.frustumCulled = false; rack.add(glowMesh);
+const hoverRing = new THREE.Mesh(new THREE.TorusGeometry(.0075, .0012, 8, 40), new THREE.MeshBasicMaterial({color: '#fff', toneMapped: false})); hoverRing.visible = false; rack.add(hoverRing);
+
+/* ============================== XR controllers ============================== */
+let passthrough = false;
+const cmf = new XRControllerModelFactory();
+const ICONTEX = {};
+function iconTex(name, bg, fg) { const k = name + bg; if (ICONTEX[k]) return ICONTEX[k]; const T = canvasTex(128, 128), g = T.g; g.fillStyle = bg; g.beginPath(); g.arc(64, 64, 60, 0, TAU); g.fill(); g.lineWidth = 6; g.strokeStyle = '#000'; g.stroke();
+  glyph(g, name, 64, 64, 34, fg || '#000', 10); return ICONTEX[k] = T.t; }
+const hands = [0, 1].map(i => {
+  const ctrl = renderer.xr.getController(i), grip = renderer.xr.getControllerGrip(i); scene.add(ctrl, grip);
+  const model = cmf.createControllerModel(grip); grip.add(model);
+  const ray = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new V3(), new V3(0, 0, -1)]), new THREE.LineBasicMaterial({color: '#fff', transparent: true, opacity: .9}));
+  ray.frustumCulled = false; ctrl.add(ray);
+  const dot = new THREE.Mesh(new THREE.SphereGeometry(.0045, 12, 10), new THREE.MeshBasicMaterial({color: '#fff', toneMapped: false, depthTest: false})); dot.renderOrder = 60; scene.add(dot); dot.visible = false;
+  const tip = new THREE.Mesh(new THREE.SphereGeometry(.006, 14, 10), new THREE.MeshBasicMaterial({color: '#FFD400', transparent: true, opacity: .8, toneMapped: false})); tip.position.set(0, 0, -.012); ctrl.add(tip);
+  const H = {i, ctrl, grip, model, ray, dot, tip, src: null, side: i ? 'right' : 'left', prev: [], icons: false, drag: null, knob: null, dragVis: null, target: null, gripOn: false};
+  H.knobRef = () => ({q: ctrl.quaternion.clone(), y: ctrl.position.y});
+  H.knobDelta = ref => { const q = ref.q.clone().invert().multiply(ctrl.quaternion), e = new THREE.Euler().setFromQuaternion(q, 'ZXY'); return -e.z / (Math.PI * .75) + (ctrl.position.y - ref.y) / .12; };
+  ctrl.addEventListener('connected', e => { H.src = e.data; H.side = e.data.handedness === 'left' ? 'left' : 'right'; H.icons = false; });
+  ctrl.addEventListener('disconnected', () => { H.src = null; });
+  return H;
+});
+const buzz = (P, v, ms) => { try { const a = P.src && P.src.gamepad && P.src.gamepad.hapticActuators && P.src.gamepad.hapticActuators[0]; if (a && a.pulse) a.pulse(v, ms); } catch (e) {} };
+function addIcons(H) {   // icons printed onto the real controller buttons (no floating labels)
+  if (H.icons || !H.model.children.length) return; const root = H.model.children[0]; let found = 0; H.grip.updateMatrixWorld(true);
+  const L = H.side === 'left', map = L ? [[/x[-_]?button/i, 'undo', '#FFD400'], [/y[-_]?button/i, 'redo', '#FFD400'], [/trigger/i, 'plug', '#00C8FF'], [/squeeze/i, 'hand', '#16C60C']]
+    : [[/a[-_]?button/i, 'x', '#FF2A2A'], [/b[-_]?button/i, 'play', '#FFD400'], [/trigger/i, 'plug', '#00C8FF'], [/squeeze/i, 'hand', '#16C60C']];
+  const inv = new THREE.Matrix4().copy(H.grip.matrixWorld).invert();
+  for (const [re, ic, col] of map) {
+    let node = null; root.traverse(o => { if (!node && re.test(o.name) && /value|pressed/i.test(o.name) === false) node = o; }); if (!node) root.traverse(o => { if (!node && re.test(o.name)) node = o; });
+    if (!node) continue; const box = new THREE.Box3().setFromObject(node); if (box.isEmpty()) continue; box.applyMatrix4(inv); const c = box.getCenter(new V3());
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({map: iconTex(ic, col, ic === 'x' ? '#fff' : '#000'), depthTest: false})); sp.renderOrder = 65;
+    if (/trigger/.test(re.source)) { sp.position.set(c.x, c.y - .004, box.min.z - .004); sp.scale.setScalar(.013); }
+    else if (/squeeze/.test(re.source)) { sp.position.set(c.x + (c.x > 0 ? 1 : -1) * (box.max.x - box.min.x) * .6, c.y, c.z); sp.scale.setScalar(.013); }
+    else { sp.position.set(c.x, box.max.y + .0025, c.z); sp.scale.setScalar(.0105); }
+    H.grip.add(sp); found++;
+  }
+  if (found) H.icons = true;
+}
+const _ro = new V3(), _rd = new V3(), _inv = new THREE.Matrix4(), _lo = new V3(), _ld = new V3(), _tipW = new V3();
+function rackHit(origin, dir) {   // ray (world) → point on the faceplate plane (rack local)
+  _inv.copy(rack.matrixWorld).invert(); _lo.copy(origin).applyMatrix4(_inv); _ld.copy(dir).transformDirection(_inv);
+  if (Math.abs(_ld.z) < 1e-5) return null; const t = -_lo.z / _ld.z; if (t < 0) return null;
+  const p = _lo.clone().addScaledVector(_ld, t); if (Math.abs(p.x) > CASEW / 2 + .03 || Math.abs(p.y) > .16) return null;
+  return {p, dist: t * rack.scale.x};
+}
+function panelHitXR(origin, dir) {
+  if (!panelMesh.visible) return null; const n = new V3(0, 0, 1).applyQuaternion(panelMesh.quaternion), d = n.dot(dir); if (Math.abs(d) < 1e-4) return null;
+  const t = n.dot(_w.copy(panelMesh.position).sub(origin)) / d; if (t < 0) return null; const p = origin.clone().addScaledVector(dir, t), l = panelMesh.worldToLocal(p.clone());
+  const hw = PANEL_W / 2, hh = PANEL_W * PH / PW / 2; if (Math.abs(l.x) > hw || Math.abs(l.y) > hh) return null;
+  return {p, px: (l.x + hw) / (2 * hw) * PW, py: (hh - l.y) / (2 * hh) * PH, dist: t};
+}
+let menuOn = true, grabState = null;
+function updateHands(dt) {
+  for (const H of hands) {
+    const gp = H.src && H.src.gamepad; if (!gp) { H.ray.visible = false; H.dot.visible = false; HOVERS[H.side === 'left' ? 0 : 1] = null; continue; }
+    addIcons(H);
+    const b = i => !!(gp.buttons[i] && gp.buttons[i].pressed), was = i => !!H.prev[i], down = i => b(i) && !was(i), up = i => !b(i) && was(i);
+    H.ctrl.updateMatrixWorld(); _ro.setFromMatrixPosition(H.ctrl.matrixWorld); _rd.set(0, 0, -1).transformDirection(H.ctrl.matrixWorld);
+    _tipW.set(0, 0, -.012).applyMatrix4(H.ctrl.matrixWorld);
+    // what am I pointing at? the tip when it touches the panel, otherwise the laser
+    const isLeft = H.side === 'left';
+    const ph = !isLeft ? panelHitXR(_ro, _rd) : null;
+    let rh = rackHit(_ro, _rd); const tipL = rack.worldToLocal(_tipW.clone());
+    if (tipL.z > -.012 / rack.scale.x && tipL.z < .03 / rack.scale.x && Math.abs(tipL.x) < CASEW / 2 + .02 && Math.abs(tipL.y) < .15) rh = {p: tipL.clone().setZ(0), dist: 0, touch: true};
+    const usePanel = ph && (!rh || ph.dist < rh.dist) && !H.drag && !H.knob;
+    let t = null;
+    if (rh && !usePanel) t = nearestCtrl(rh.p.x, rh.p.y, H.drag ? dragFilter(H) : null, rack.scale.x);
+    H.target = t; HOVERS[isLeft ? 0 : 1] = usePanel ? null : t;
+    // laser always visible, ending where it lands
+    let end = null; if (usePanel) end = ph.p; else if (rh) end = rack.localToWorld((t ? new V3(t.x, t.y, .002) : rh.p.clone()));
+    const len = end ? _ro.distanceTo(end) : .5; H.ray.scale.z = Math.max(.001, len); H.ray.visible = true; H.ray.material.opacity = end ? .95 : .35;
+    H.ray.material.color.set(H.drag ? TY[H.drag.t] : t ? '#FFD400' : '#ffffff');
+    H.dot.visible = !!end; if (end) { H.dot.position.copy(end); H.dot.scale.setScalar(usePanel ? 1 : Math.max(.6, Math.sqrt(rack.scale.x) * .8)); }
+    if (usePanel) { panelMove(ph.px, ph.py); if (down(0)) panelDown(ph.px, ph.py); }
+    if (up(0) && slideHit) panelUp();
+    // trigger: patch / turn / press. Left trigger in the air toggles the menu.
+    if (down(0) && !usePanel) { if (!pDown(H, t) && isLeft) { menuOn = !menuOn; tick(menuOn ? 1200 : 800, .04, .08); } }
+    if (H.knob) { pMoveKnob(H); if (up(0)) pUp(H, t); }
+    if (H.drag) { const free = rh ? rh.p.clone().setZ(.02) : rack.worldToLocal(_tipW.clone()); showDrag(H, free, t); if (up(0)) pUp(H, t); }
+    // thumbstick left/right fine-tunes the knob you point at
+    const sx = gp.axes[2] || 0; if (t && t.kind === 'knob' && Math.abs(sx) > .25 && !H.knob) { const p = MODS[t.m].d.params[t.i]; const u = norm(p, MODS[t.m].pv[t.i]) + sx * dt * .35; const v = denorm(p, u); if (v !== MODS[t.m].pv[t.i]) run({k: 'p', m: t.m, i: t.i, v}); }
+    // A = delete cables at this jack · B = play/pause · X = undo · Y = redo
+    if (down(4)) { if (isLeft) undo(); else if (!deleteAt(t)) tick(300); }
+    if (down(5)) { if (isLeft) redo(); else act({k: 'p', m: MID.clk, i: 1, v: MODS[MID.clk].pv[1] > .5 ? 0 : 1}); }
+    H.gripOn = b(1);
+    H.prev = gp.buttons.map(x => x.pressed);
+  }
+  updateGrab();
+}
+// grip one hand = carry the case · both grips = scale + turn (you get bigger or smaller)
+function updateGrab() {
+  const on = hands.filter(h => h.gripOn && h.src);
+  const sig = on.map(h => h.i).join(',');
+  if (!grabState || grabState.sig !== sig) {
+    grabState = {sig}; if (on.length === 1) { const g = on[0].grip; g.updateMatrixWorld(); grabState.rel = new THREE.Matrix4().copy(g.matrixWorld).invert().multiply(rack.matrixWorld); }
+    else if (on.length === 2) { const a = on[0].grip.getWorldPosition(new V3()), b = on[1].grip.getWorldPosition(new V3()); grabState.d0 = a.distanceTo(b); grabState.s0 = rack.scale.x;
+      grabState.ang0 = Math.atan2(b.x - a.x, b.z - a.z); grabState.q0 = rack.quaternion.clone(); grabState.mid0 = a.clone().add(b).multiplyScalar(.5); grabState.p0 = rack.position.clone(); }
+    if (on.length) tick(600, .03, .06); return;
+  }
+  if (on.length === 1) { const m = new THREE.Matrix4().copy(on[0].grip.matrixWorld).multiply(grabState.rel); const sc = new V3(); m.decompose(rack.position, rack.quaternion, sc); }
+  else if (on.length === 2) {
+    const a = on[0].grip.getWorldPosition(new V3()), b = on[1].grip.getWorldPosition(new V3()), mid = a.clone().add(b).multiplyScalar(.5);
+    const k = clamp(a.distanceTo(b) / Math.max(.02, grabState.d0), .05, 40), s = clamp(grabState.s0 * k, .25, 24), ratio = s / grabState.s0;
+    const dAng = Math.atan2(b.x - a.x, b.z - a.z) - grabState.ang0, qy = new THREE.Quaternion().setFromAxisAngle(new V3(0, 1, 0), dAng);
+    rack.quaternion.copy(qy).multiply(grabState.q0); rack.scale.setScalar(s);
+    rack.position.copy(grabState.p0).sub(grabState.mid0).multiplyScalar(ratio).applyQuaternion(qy).add(mid);
+  }
+}
+function setSize(k) { rack.scale.setScalar(k); if (renderer.xr.isPresenting) bringHere(); panelDirty = true; }
+function bringHere() {
+  const head = camera.getWorldPosition(new V3()), dir = camera.getWorldDirection(new V3()); dir.y = 0; if (dir.lengthSq() < 1e-4) dir.set(0, 0, -1); dir.normalize();
+  const s = rack.scale.x, k = clamp((s - 1) / 3, 0, 1); rack.position.copy(head).addScaledVector(dir, .36 + .2 * s); rack.position.y = head.y - lerp(.32, .12, k);
+  rack.quaternion.setFromEuler(new THREE.Euler(lerp(-.32, -.06, k), Math.atan2(-dir.x, -dir.z), 0, 'YXZ'));
+  const desk = world.userData.desk; desk.visible = s < 1.5; desk.position.set(rack.position.x, Math.max(.3, rack.position.y - .15 * s), rack.position.z - .03); desk.children.slice(1).forEach(l => { l.scale.y = desk.position.y; l.position.y = -desk.position.y / 2; }); desk.rotation.y = Math.atan2(-dir.x, -dir.z); panelDirty = true;
+}
+function setPass(v) { passthrough = v; applyWorld(); panelDirty = true; }
+function applyWorld() { const pt = passthrough && renderer.xr.isPresenting; scene.background = pt ? null : BG; world.visible = !pt; world.userData.desk.visible = renderer.xr.isPresenting && rack.scale.x < 1.5; }
+function placePanel() {   // the menu rides above the left controller and turns to face you
+  const L = hands.find(h => h.side === 'left' && h.src); if (!L || !menuOn) { panelMesh.visible = false; return; }
+  const g = L.grip.getWorldPosition(new V3()), head = camera.getWorldPosition(new V3());
+  panelMesh.position.copy(g).add(new V3(0, .17, 0)); const look = head.clone(); look.y = lerp(head.y, panelMesh.position.y, .4); panelMesh.lookAt(look); panelMesh.visible = true;
+}
+
+/* ============================== mouse + touch (phones, tablets, computers) ============================== */
+const mouseP = {i: 2, side: 'mouse', drag: null, knob: null, dragVis: null, src: null};
+let lastPT = 'mouse', mxy = [0, 0], mRay = new THREE.Raycaster(), mDown = false;
+mouseP.knobRef = () => ({x: mxy[0], y: mxy[1]});
+mouseP.knobDelta = ref => ((ref.y - mxy[1]) + (mxy[0] - ref.x) * .5) / 220;
+function mouseTarget() {
+  mRay.setFromCamera(new THREE.Vector2(mxy[0] / innerWidth * 2 - 1, -(mxy[1] / innerHeight) * 2 + 1), camera);
+  const h = rackHit(mRay.ray.origin, mRay.ray.direction); if (!h) return {h: null, t: null};
+  return {h, t: nearestCtrl(h.p.x, h.p.y, mouseP.drag ? dragFilter(mouseP) : null, rack.scale.x * 1.2)};
+}
+const glEl = $('#gl');
+glEl.addEventListener('pointerdown', e => {
+  lastPT = e.pointerType; if (renderer.xr.isPresenting || eyesOf) return; mxy = [e.clientX, e.clientY]; const {t} = mouseTarget(); unlock();
+  if (t && e.button === 0) { e.stopImmediatePropagation(); e.preventDefault(); controls.enabled = false; glEl.setPointerCapture(e.pointerId); mDown = true; pDown(mouseP, t); }
+}, true);
+glEl.addEventListener('pointermove', e => { mxy = [e.clientX, e.clientY]; if (mDown) { const {h, t} = mouseTarget(); if (mouseP.knob) pMoveKnob(mouseP); if (mouseP.drag) showDrag(mouseP, h ? h.p.clone().setZ(.02) : new V3(0, 0, .02), t); } }, true);
+const mouseUp = e => { if (!mDown) return; mDown = false; controls.enabled = true; mxy = [e.clientX, e.clientY]; const {t} = mouseTarget(); pUp(mouseP, t); };
+glEl.addEventListener('pointerup', mouseUp, true); glEl.addEventListener('pointercancel', mouseUp, true);
+addEventListener('keydown', e => { if (e.key === 'z' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.shiftKey ? redo() : undo(); } else if (e.key === ' ') { e.preventDefault(); unlock(); act({k: 'p', m: MID.clk, i: 1, v: MODS[MID.clk].pv[1] > .5 ? 0 : 1}); }
+  else if (e.key === 'Delete' || e.key === 'Backspace') { const {t} = mouseTarget(); deleteAt(t); } });
+glEl.addEventListener('contextmenu', e => e.preventDefault());
+
+/* ============================== multiplayer (PeerJS) ============================== */
+const PCOL = ['#FFD400', '#00C8FF', '#FF3DA5', '#16C60C', '#FF6A00', '#B14DFF'];
+const NET = {on: false, host: false, code: '', peer: null, conns: new Map(), hostConn: null, me: 's', remotes: new Map(), entry: '', status: '', nextId: 1, off: 0, pings: [], lastPing: 0, lastPose: 0, lastSeq: 0, seqMiss: 0, names: new Map()};
+let eyesOf = null;
+function netLoadPeer() { return new Promise((res, rej) => { if (window.Peer) return res(); const sc = document.createElement('script'); sc.src = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js'; sc.onload = res; sc.onerror = () => rej(new Error('no peer lib')); document.head.appendChild(sc); }); }
+const netPeer = id => id ? new Peer(id) : new Peer();
+const roomId = code => 'jackpotxr-' + code;
+async function netHost() {
+  if (NET.on) return; NET.status = 'wait'; panelDirty = true;
+  try { await netLoadPeer(); } catch (e) { NET.status = 'err'; panelDirty = true; return; }
+  const tryCode = left => {
+    const code = String(1000 + Math.floor(Math.random() * 9000)), peer = netPeer(roomId(code));
+    peer.on('open', () => { NET.peer = peer; NET.on = true; NET.host = true; NET.code = code; NET.me = 'h'; NET.off = 0; NET.status = ''; panelDirty = true; tick(1500); });
+    peer.on('error', e => { if (e.type === 'unavailable-id' && left > 0) { peer.destroy(); tryCode(left - 1); } else { NET.status = 'err'; panelDirty = true; } });
+    peer.on('connection', c => { const id = 'p' + NET.nextId++;
+      c.on('open', () => { NET.conns.set(id, c); c.send({t: 'hello', you: id, state: snapshot(), lesson: null}); hostRelay({t: 'joined', id}, id); panelDirty = true; tick(1700, .08); });
+      c.on('data', m => { if (!m || typeof m !== 'object') return; if (m.t === 'ping') { c.send({t: 'pong', c: m.c, h: ctx ? ctx.currentTime : 0}); return; } m.id = id; netMsg(m); hostRelay(m, id); });
+      c.on('close', () => { NET.conns.delete(id); dropRemote(id); hostRelay({t: 'bye', id}, id); panelDirty = true; }); });
+  };
+  tryCode(5);
+}
+async function netJoin(code) {
+  if (NET.on || code.length !== 4) return; NET.status = 'wait'; panelDirty = true;
+  try { await netLoadPeer(); } catch (e) { NET.status = 'err'; panelDirty = true; return; }
+  const peer = netPeer(); let ok = false;
+  const to = setTimeout(() => { if (!ok) { NET.status = 'err'; peer.destroy(); panelDirty = true; } }, 12000);
+  peer.on('open', () => { const c = peer.connect(roomId(code), {reliable: true}); NET.hostConn = c;
+    c.on('open', () => { ok = true; clearTimeout(to); NET.peer = peer; NET.on = true; NET.host = false; NET.code = code; NET.status = ''; NET.pings = []; panelDirty = true; tick(1500); });
+    c.on('data', m => { if (m && typeof m === 'object') netMsg(m); });
+    c.on('close', () => { netLeave(); }); });
+  peer.on('error', () => { NET.status = 'err'; panelDirty = true; });
+}
+function netLeave() { try { if (NET.peer) NET.peer.destroy(); } catch (e) {} NET.on = false; NET.host = false; NET.peer = null; NET.hostConn = null; NET.conns.clear(); NET.code = ''; NET.me = 's'; NET.off = 0; if (node) node.port.postMessage({t: 'off', v: 0});
+  for (const id of [...NET.remotes.keys()]) dropRemote(id); eyesOf = null; panelDirty = true; }
+function netSend(m) { if (!NET.on) return; m.id = NET.me; if (NET.host) { for (const c of NET.conns.values()) if (c.open) c.send(m); } else if (NET.hostConn && NET.hostConn.open) NET.hostConn.send(m); }
+function hostRelay(m, from) { for (const [id, c] of NET.conns) if (id !== from && c.open) c.send(m); }
+function netOp(op) { if (NET.on) netSend({t: 'op', op}); }
+function netMsg(m) {
+  if (m.t === 'hello') { NET.me = m.you; exec({k: 'all', s: m.state}); UNDO = []; REDO = []; panelDirty = true; return; }
+  if (m.t === 'op') { exec(m.op); dirty(); panelDirty = true; return; }
+  if (m.t === 'pong') { if (!ctx) return; const now = ctx.currentTime, rtt = now - m.c; if (rtt < 0 || rtt > 2) return; NET.pings.push([rtt, m.h + rtt / 2 - now]); if (NET.pings.length > 9) NET.pings.shift();
+    const best = [...NET.pings].sort((a, b) => a[0] - b[0]).slice(0, 4), off = best.reduce((a, b) => a + b[1], 0) / best.length; if (Math.abs(off - NET.off) > .002 && node) node.port.postMessage({t: 'off', v: off}); NET.off = off; return; }
+  if (m.t === 'seq') { if (NET.host) return; const mine = exOf(MID.seq, 0); if (mine !== m.v) { if (++NET.seqMiss >= 2 && node) { node.port.postMessage({t: 'step', m: MID.seq, v: m.v}); NET.seqMiss = 0; } } else NET.seqMiss = 0; return; }
+  if (m.t === 'bye') { dropRemote(m.id); return; }
+  if (m.t === 'pose') { poseRemote(m); return; }
+}
+function netTick(now) {
+  if (!NET.on) return;
+  if (!NET.host && ctx && now - NET.lastPing > 1500) { NET.lastPing = now; netSend({t: 'ping', c: ctx.currentTime}); }
+  if (NET.host && now - NET.lastSeq > 2000) { NET.lastSeq = now; netSend({t: 'seq', v: exOf(MID.seq, 0)}); }
+  if (now - NET.lastPose > 66) { NET.lastPose = now; sendPose(); }
+}
+const r3 = v => [+v.x.toFixed(4), +v.y.toFixed(4), +v.z.toFixed(4)], r4 = q => [+q.x.toFixed(4), +q.y.toFixed(4), +q.z.toFixed(4), +q.w.toFixed(4)];
+const rackQinv = () => rack.getWorldQuaternion(new THREE.Quaternion()).invert();
+function localPose(obj) { const p = rack.worldToLocal(obj.getWorldPosition(new V3())), q = rackQinv().multiply(obj.getWorldQuaternion(new THREE.Quaternion())); return [...r3(p), ...r4(q)]; }
+function sendPose() {   // poses are relative to the case, so everyone sees each other around their own copy of it
+  const xr = renderer.xr.isPresenting, msg = {t: 'pose', k: xr ? 'hmd' : 'scr', s: +rack.scale.x.toFixed(3), h: localPose(xr ? renderer.xr.getCamera() : camera), c: [], d: []};
+  if (xr) for (const H of hands) if (H.src) { msg.c.push(localPose(H.grip)); const end = H.dot.visible ? r3(rack.worldToLocal(H.dot.position.clone())) : null; msg.c[msg.c.length - 1].push(end ? 1 : 0, ...(end || [0, 0, 0])); }
+  for (const P of [...hands, mouseP]) if (P.drag && P.dragVis && P.dragVis.curve) { const D = P.drag; msg.d.push([D.fixed.m, D.fixed.i, D.fixed.out ? 1 : 0, D.t, ...r3(P.dragVis.curve.points[D.fixed.out ? 4 : 0])]); }
+  netSend(msg);
+}
+function remote(id) {
+  let r = NET.remotes.get(id); if (r) return r;
+  const col = PCOL[(NET.remotes.size + 1) % PCOL.length], grp = new THREE.Group(); rack.add(grp);
+  const mat = new THREE.MeshStandardMaterial({color: col, roughness: .5}), dark = new THREE.MeshStandardMaterial({color: '#000', roughness: .3});
+  const head = new THREE.Group(); const cube = new THREE.Mesh(new THREE.BoxGeometry(.19, .19, .19), mat); head.add(cube);
+  const visor = new THREE.Mesh(new THREE.BoxGeometry(.16, .055, .01), dark); visor.position.set(0, .015, -.097); head.add(visor);
+  for (const s of [-1, 1]) { const eye = new THREE.Mesh(new THREE.SphereGeometry(.013, 10, 8), new THREE.MeshBasicMaterial({color: '#fff'})); eye.position.set(s * .04, .015, -.104); head.add(eye); }
+  const crown = new THREE.Group(); const cm = new THREE.MeshStandardMaterial({color: '#FFD400', metalness: .6, roughness: .3});
+  crown.add(new THREE.Mesh(new THREE.CylinderGeometry(.07, .07, .03, 20, 1, true), cm)); for (let k = 0; k < 5; k++) { const sp = new THREE.Mesh(new THREE.ConeGeometry(.016, .04, 8), cm); const a = k / 5 * TAU; sp.position.set(Math.cos(a) * .07, .033, Math.sin(a) * .07); crown.add(sp); }
+  crown.position.y = .11; crown.visible = false; head.add(crown);
+  const phone = new THREE.Mesh(new THREE.BoxGeometry(.075, .15, .012), mat); phone.visible = false; grp.add(phone);
+  grp.add(head);
+  const ctrls = [0, 1].map(() => { const g = new THREE.Group(); g.add(new THREE.Mesh(new THREE.CapsuleGeometry(.018, .06, 4, 10), mat)); g.children[0].rotation.x = -.9; grp.add(g); g.visible = false;
+    const ln = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new V3(), new V3()]), new THREE.LineBasicMaterial({color: col})); ln.frustumCulled = false; grp.add(ln); ln.visible = false; return {g, ln}; });
+  r = {id, col, grp, head, crown, phone, ctrls, drags: [], k: 'hmd', s: 1, seen: performance.now()};
+  NET.remotes.set(id, r); panelDirty = true; return r;
+}
+function dropRemote(id) { const r = NET.remotes.get(id); if (!r) return; r.drags.forEach(disposeCableVisual); r.grp.traverse(o => { if (o.geometry) o.geometry.dispose(); }); r.grp.removeFromParent(); NET.remotes.delete(id); if (eyesOf === id) eyesOf = null; panelDirty = true; }
+function poseRemote(m) {
+  const r = remote(m.id); r.seen = performance.now(); r.k = m.k; r.s = m.s || 1; const inv = 1 / r.s;
+  const isH = m.k === 'hmd'; r.head.visible = isH; r.phone.visible = !isH; r.crown.visible = m.id === 'h';
+  const tgt = isH ? r.head : r.phone; tgt.position.set(m.h[0], m.h[1], m.h[2]); tgt.quaternion.set(m.h[3], m.h[4], m.h[5], m.h[6]); tgt.scale.setScalar(inv); r.hp = m.h;
+  r.ctrls.forEach((c, i) => { const d = m.c[i]; c.g.visible = !!d; c.ln.visible = !!(d && d[7]); if (!d) return; c.g.position.set(d[0], d[1], d[2]); c.g.quaternion.set(d[3], d[4], d[5], d[6]); c.g.scale.setScalar(inv);
+    if (d[7]) { const a = c.ln.geometry.attributes.position; a.setXYZ(0, d[0], d[1], d[2]); a.setXYZ(1, d[8], d[9], d[10]); a.needsUpdate = true; } });
+  (m.d || []).forEach((d, i) => { const vis = r.drags[i] || (r.drags[i] = {}); const fixed = jackPos.get(d[0] + ':' + d[1] + (d[2] ? ':o' : ':i')), free = new V3(d[4], d[5], d[6]);
+    if (d[2]) buildCableVisual(vis, fixed, free, ZN, d[3]); else buildCableVisual(vis, free, fixed, ZN, d[3]); vis.sig = d[2] ? MODS[d[0]].ob + d[1] : -1; vis.t = d[3]; });
+  for (let i = (m.d || []).length; i < r.drags.length; i++) disposeCableVisual(r.drags[i]); r.drags.length = (m.d || []).length;
+}
+function drawPlayers(X, CWD) {
+  if (!NET.on) {
+    btn(X, 24, CWD / 2 - 10, 200, netHost, {icon: 'crown', s: 60, col: '#FFD400', ic: '#FFD400'});
+    pg.fillStyle = '#000'; pg.beginPath(); pg.roundRect(X + CWD / 2 + 10, 24, CWD / 2 - 10, 90, 16); pg.fill();
+    for (let k = 0; k < 4; k++) { pg.font = `54px ${BUNGEE}`; pg.fillStyle = '#FF3DA5'; pg.textAlign = 'center'; pg.textBaseline = 'middle'; pg.fillText(NET.entry[k] || '·', X + CWD / 2 + 60 + k * ((CWD / 2 - 60) / 4), 72); }
+    const kx = X + CWD / 2 + 10, kw = (CWD / 2 - 10) / 3;
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 'back', 0, 'check'].forEach((d, k) => { const x = kx + (k % 3) * kw, y = 126 + Math.floor(k / 3) * 120;
+      btn(x + 4, y, kw - 8, 110, () => { if (d === 'back') NET.entry = NET.entry.slice(0, -1); else if (d === 'check') netJoin(NET.entry); else if (NET.entry.length < 4) NET.entry += d; },
+        typeof d === 'number' ? {text: String(d), fs: 50} : {icon: d, s: 28, col: d === 'check' ? '#16C60C' : '#444', ic: d === 'check' ? '#16C60C' : '#fff'}); });
+    if (NET.status) { pg.fillStyle = NET.status === 'err' ? '#FF2A2A' : '#FFD400'; pg.beginPath(); pg.arc(X + 60, 300, 30, 0, TAU); pg.fill(); glyph(pg, NET.status === 'err' ? 'x' : 'orbit', X + 60, 300, 18, '#000', 5); }
+    return;
+  }
+  pg.fillStyle = '#000'; pg.beginPath(); pg.roundRect(X, 24, CWD, 130, 20); pg.fill(); glyph(pg, 'crown', X + 70, 89, 36, '#FFD400');
+  pg.font = `92px ${BUNGEE}`; pg.fillStyle = '#FFD400'; pg.textAlign = 'center'; pg.textBaseline = 'middle'; pg.fillText(NET.code, X + CWD / 2 + 40, 96);
+  const list = [{id: NET.me, col: '#fff', me: true}, ...[...NET.remotes.values()]];
+  list.forEach((r, k) => { const x = X + (k % 4) * (CWD / 4), y = 180 + Math.floor(k / 4) * 170;
+    pg.fillStyle = '#1c1c26'; pg.beginPath(); pg.roundRect(x, y, CWD / 4 - 14, 150, 18); pg.fill(); pg.lineWidth = 5; pg.strokeStyle = r.me ? '#fff' : r.col; pg.stroke();
+    glyph(pg, r.k === 'scr' ? 'phone' : 'head', x + (CWD / 4 - 14) / 2, y + 60, 34, r.col); if (r.id === 'h') glyph(pg, 'crown', x + (CWD / 4 - 14) / 2, y + 18, 18, '#FFD400');
+    if (!r.me && r.k === 'hmd' && !renderer.xr.isPresenting) { const on = eyesOf === r.id; btn(x + 14, y + 100, CWD / 4 - 42, 42, () => { eyesOf = on ? null : r.id; }, {icon: 'eye', s: 16, on, col: r.col}); } });
+  if (eyesOf) btn(X, 540, CWD / 2 - 10, 80, () => { eyesOf = null; }, {icon: 'orbit', s: 26, col: '#00C8FF', ic: '#00C8FF'});
+  btn(X + CWD / 2 + 10, 540, CWD / 2 - 10, 80, netLeave, {icon: 'door', s: 26, col: '#FF2A2A', ic: '#FF2A2A'});
+}
+
+/* ============================== frame loop ============================== */
+const _hp = new V3(), _hq = new THREE.Quaternion();
+let lastT = performance.now(), wasXR = false, panelT = 0;
+function flash() {}
+renderer.setAnimationLoop(() => {
+  const now = performance.now(), dt = Math.min(.05, (now - lastT) / 1000); lastT = now;
+  const xr = renderer.xr.isPresenting;
+  if (xr !== wasXR) { wasXR = xr; $('#card').classList.toggle('inxr', xr); $('#panelWrap').style.display = xr ? 'none' : ''; panelMesh.visible = false; applyWorld(); if (xr) setTimeout(bringHere, 300); panelDirty = true; }
+  if (!xr) {
+    if (eyesOf && NET.remotes.get(eyesOf) && NET.remotes.get(eyesOf).hp) { const h = NET.remotes.get(eyesOf).hp; rack.updateMatrixWorld();
+      camera.position.copy(rack.localToWorld(new V3(h[0], h[1], h[2]))); camera.quaternion.copy(rack.getWorldQuaternion(new THREE.Quaternion()).multiply(new THREE.Quaternion(h[3], h[4], h[5], h[6]))); controls.enabled = false; }
+    else { if (!controls.enabled && !mDown) controls.enabled = true; controls.update(); }
+  }
+  scene.updateMatrixWorld();
+  if (xr) { updateHands(dt); placePanel(); } else { HOVERS[0] = HOVERS[1] = null; HOVERS[2] = mDown && mouseP.knob ? mouseP.knob.t : (lastPT === 'touch' && !mDown) ? null : mouseTarget().t; }
+  netTick(now);
+  for (const r of NET.remotes.values()) r.grp.visible = r.id !== eyesOf;
+  // what you're pointing at: white ring + peek bubble with the live signal there
+  const hv = HOVERS.find(h => h) || null;
+  hoverRing.visible = !!hv; if (hv) { hoverRing.position.set(hv.x, hv.y, .0035); hoverRing.scale.setScalar(hv.kind === 'knob' ? (hv.r / .0075) : 1); }
+  knobObj.forEach(k => k.glowRing.visible = false); for (const h of HOVERS) if (h && h.kind === 'knob') { const k = knobObj.get(h.key); if (k) k.glowRing.visible = true; }
+  if (hv && hv.kind === 'jack') { const o = hv.out ? MODS[hv.m].ob + hv.i : srcOf(hv.m, hv.i); drawSignal(peek, o); placeBubble(peek, new V3(hv.x, hv.y, .01), .075, .05); } else peek.mesh.visible = false;
+  // glow: while carrying a cable, the jacks that usually take that kind of signal light up
+  glowMesh.count = 0; const carrying = [...hands, mouseP].find(P => P.drag);
+  if (carrying && S.glow) { const D = carrying.drag, pul = .75 + .25 * Math.sin(now / 120);
+    for (const c of CTRLS) { if (c.kind !== 'jack' || c.out === D.fixed.out || glowMesh.count >= 64) continue; if (!(c.t === D.t || c.t === 'any' || D.t === 'any')) continue;
+      _m4.compose(new V3(c.x, c.y, .0028), _q.identity(), _s.setScalar(pul)); glowMesh.setMatrixAt(glowMesh.count, _m4); glowMesh.setColorAt(glowMesh.count, _c.set(TY[D.t])); glowMesh.count++; }
+    glowMesh.instanceMatrix.needsUpdate = true; if (glowMesh.instanceColor) glowMesh.instanceColor.needsUpdate = true; }
+  // cables: signal beads travel from the output to the input
+  beadI = 0;
+  for (const c of CABLES.values()) beadsFor(c, MODS[c.fo[0]].ob + c.fo[1], c.t);
+  for (const P of [...hands, mouseP]) if (P.drag && P.dragVis && P.dragVis.bp) beadsFor(P.dragVis, P.dragSig, P.drag.t);
+  for (const r of NET.remotes.values()) r.drags.forEach(v => { if (v.bp) beadsFor(v, v.sig, v.t); });
+  beads.count = beadI; beads.instanceMatrix.needsUpdate = true; if (beads.instanceColor) beads.instanceColor.needsUpdate = true;
+  // output LEDs
+  for (let o = 0; o < NOUT; o++) { const t = OUTTYPE[o], v = SUM[o], b = t === 'audio' ? clamp(v * 1.4, 0, 1) : t === 'gate' ? (v > .5 ? 1 : 0) : t === 'pitch' ? clamp(v / 2, 0, 1) : clamp(Math.abs(v), 0, 1);
+    _c.set(t === 'cv' && v < 0 ? '#B14DFF' : TY[t]).multiplyScalar(.08 + b * .92); ledMesh.setColorAt(o, _c); } ledMesh.instanceColor.needsUpdate = true;
+  // seq + clock buttons light up
+  const st = exOf(MID.seq, 0), seq = MODS[MID.seq];
+  for (let i = 0; i < 8; i++) { const b = btnObj.get(MID.seq + ':' + (8 + i)); if (!b) continue; const on = seq.pv[8 + i] > .5; b.material.color.set(i === st ? '#ffffff' : on ? TY.pitch : '#2a2a30'); b.material.emissive.set(i === st ? '#888' : on ? '#443c00' : '#000'); }
+  const rb = btnObj.get(MID.clk + ':1'); if (rb) { const on = MODS[MID.clk].pv[1] > .5; rb.material.color.set(on ? (exOf(MID.clk, 0) < .2 ? '#ffffff' : '#16C60C') : '#FF2A2A'); }
+  // explainer bubbles over every cable
+  let ei = 0;
+  if (S.bubbles) for (const c of CABLES.values()) { if (ei >= EXPL.length || !c.curve) break; const B = EXPL[ei++]; drawSignal(B, MODS[c.fo[0]].ob + c.fo[1]); placeBubble(B, c.curve.getPointAt(.5), .05, .028); }
+  for (; ei < EXPL.length; ei++) EXPL[ei].mesh.visible = false;
+  lessonTick(dt);
+  updateScreens();
+  flushWatch();
+  if (S.tab === 'play' || S.tab === 'see' || panelDirty) { if (now - panelT > (xr ? 60 : 40)) { panelT = now; drawPanel(); } }
+  renderer.render(scene, camera);
+});
+
+/* ============================== start ============================== */
+async function enter(mode) {
+  unlock();
+  try {
+    const s = await navigator.xr.requestSession(mode, {optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']});
+    passthrough = mode === 'immersive-ar'; s.addEventListener('end', () => { applyWorld(); });
+    await renderer.xr.setSession(s); applyWorld();
+  } catch (e) { console.warn(e); }
+}
+$('#mrBtn').addEventListener('click', () => enter('immersive-ar'));
+$('#vrBtn').addEventListener('click', () => enter('immersive-vr'));
+(async () => {
+  const sup = async m => { try { return !!(navigator.xr && await navigator.xr.isSessionSupported(m)); } catch (e) { return false; } };
+  const ar = await sup('immersive-ar'), vr = await sup('immersive-vr');
+  if (!ar) $('#mrBtn').style.display = 'none'; if (!vr) $('#vrBtn').style.display = 'none';
+  if (!ar && !vr) $('#card').style.display = 'none';
+})();
+(function boot() {
+  let saved = null; try { saved = JSON.parse(localStorage.getItem('jackpot-xr') || 'null'); } catch (e) {}
+  if (saved && saved.p) loadState(saved); else exec(presetOps(2, true));
+  applyWorld();
+  if (innerWidth < 700) { const port = innerHeight > innerWidth; camera.position.set(0, 1.16, port ? 1.05 : .6); controls.target.set(0, port ? 1.12 : 1.07, 0); camera.fov = port ? 60 : 50; camera.updateProjectionMatrix(); controls.update(); }
+  else { controls.target.set(-.09, 1.07, 0); camera.position.set(-.09, 1.2, .56); controls.update(); }
+  document.fonts && document.fonts.ready.then(() => { panelDirty = true; });
+})();
+document.addEventListener('pointerdown', unlock, {once: false, passive: true});
+window.__jp = {ctl: controls, netMsg, poseRemote, setEyes: v => { eyesOf = v; }, setTab: t => { S.tab = t; panelDirty = true; }, MODS, CABLES, act, exec, presetOps, lessonStart, SUM, NET, S, get ctx() { return ctx; }, rack, camera, CTRLS, pDown, pUp, mouseP, WIN, snapshot};
+</script>
+</body>
+</html>

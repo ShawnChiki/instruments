@@ -63,3 +63,19 @@ Sunspot for the Meta Quest, played with your hands (controllers work too). Open 
 6. **Left rail tabs:** Voice, Arp, Tone, Synth, Space (echo synced to the tempo with repeats, tone and ping-pong; room; menu shape: wide at the bottom or tall at the side), Paths and Jam. Pop-ups are off unless you turn them on.
 
 The last recording and your paths are kept on the headset between visits.
+
+## Jackpot XR (`jackpot-xr/`)
+
+A Eurorack-style modular synth you patch with cables. It's made for the Meta Quest (MR or VR) and also works on phones and computers. Nearly everything is explained with pictures instead of words.
+
+1. **The case:** two rows of modules. Top row: Clock, 8-step Sequencer, LFO, two Envelopes, Mixer. Bottom row: two Oscillators, Filter, two VCAs, Scope, Output. Every label is an icon. The icons at either end of a knob show what turning it all the way down or all the way up does.
+2. **Signal colours:** red = audio, yellow = pitch, blue = gate/clock, green = modulation. Outputs sit on a coloured plate; inputs have a coloured ring. Each output has an LED that shows its level.
+3. **Cables:** pull a cable from an output and drop it on an input (or start from an input). Pick up a plugged-in end to move it, or drop it in the air to remove it. One output can feed many cables. Beads move along every cable from the output to the input, replaying the signal, so clock pulses hop down the gate wires in time with the tempo.
+4. **Screens:** every module has a live screen. The Oscillator shows its wave and pitch, the Filter its curve with input vs output, the Envelope its shape with a dot riding it, the Sequencer its steps, and the Clock its four pulse lanes. Point at a knob and the part of the screen it changes lights up.
+5. **Peek:** point at any jack to see a bubble with the live signal there. The eye tab can also show a bubble over every cable, light up matching inputs while you carry a cable, and turn the beads on or off.
+6. **Patches tab:** six classic patches, shown as little module chains. ⚡ loads one instantly. The steps button builds it one cable at a time: a ghost cable and a ghost plug show where the next cable goes, and the next one appears when you plug it in.
+7. **Quest controllers:** the icons are on the buttons themselves. Trigger = patch / turn a knob (twist your wrist or move up and down) / press. Right stick left-right fine-tunes the knob you point at. A = remove the cables at that jack, B = play/pause, X = undo, Y = redo. Left trigger in the air shows or hides the menu above your left hand. Grip = carry the case; both grips = scale it and turn it (you grow or shrink). The Space tab has MR/VR, case sizes and "bring it here".
+8. **Phone / computer:** drag from jack to jack, drag knobs up and down, and drag empty space to orbit. Space = play/pause, Ctrl+Z = undo, Delete = remove the cables at the jack under the mouse.
+9. **Multiplayer (players tab):** the crown hosts and shows a 4-digit code; others type it in. Everyone patches the same case and runs the sound on their own device, on a shared clock. You see other people as blockheads (the host wears a crown) along with their lasers and the cables they're carrying. Phones and computers keep their own free view, and the eye button shows a headset player's view.
+
+The patch is kept on the device between visits.
