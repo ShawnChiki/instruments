@@ -49,7 +49,7 @@ On a computer, click and drag across the wave to set a window. The last recordin
 
 Sunspot for the Meta Quest, played with your hands (controllers work too). Open it in the Quest browser and tap **Enter XR** to see the suns in your room, or **VR instead** for the black-sun space.
 
-1. **Rec** (top of the menu): talk, sing or rap for up to two minutes. A see-through microphone appears in your hand while it records. Each chop becomes a sun; up is higher pitch and similar sounds float together.
+1. **Rec** (top of the menu): talk, sing or rap for up to two minutes. Each recording is added as a new take and the cloud re-sorts around all of them (or set it to replace). Switch takes on and off, delete them (Undo brings them back) and colour the suns by take in the Voice tab. A see-through microphone appears in your hand while it records. Each chop becomes a sun; up is higher pitch and similar sounds float together.
 2. **Modes** (top of the menu):
    - **Pinch:** the nearest suns play as an arpeggio until you let go.
    - **Sphere:** the gap between thumb and index finger is a sphere and every sun inside plays. A quick pinch drops it where it is. Quick-pinch a dropped sphere's centre to delete it, hold the centre to move it, or pinch its edge to resize it.

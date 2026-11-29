@@ -77,7 +77,7 @@ const AF2 = '-apple-system, "SF Pro Display", "Helvetica Neue", Helvetica, Arial
 /* ================= settings ================= */
 const DEF = {sens:.55, maxLen:.25, bpm:92, div:4, pattern:'up', notes:4, gate:.6, tone:0, snap:false, key:9, scale:'minPent',
   mix:0, wave:'glass', oct:0, cutoff:.55, echo:0, verb:0, vol:.85, twist:false, labels:true, layout:'pitch',
-  reach:.05, blend:true, handMode:'pinch', fcycle:1, fTogether:false, fTiming:'fill', tips:false, menuShape:'wide', erase:false, lock:true, jamShow:true, jamTempo:true, jamHear:true, jamVol:.9, calFloor:true, pathTiming:'grid', echoSync:'1/8d', echoMs:300, echoFb:.4, echoTone:.5, ping:false, hold:false, pathDir:'fwd', pathMute:false, tab:'voice', menu:true};
+  reach:.05, blend:true, handMode:'pinch', fcycle:1, fTogether:false, fTiming:'fill', tips:false, menuShape:'wide', erase:false, lock:true, jamShow:true, jamTempo:true, jamHear:true, jamVol:.9, calFloor:true, takeMode:'add', sunColor:'pitch', pathTiming:'grid', echoSync:'1/8d', echoMs:300, echoFb:.4, echoTone:.5, ping:false, hold:false, pathDir:'fwd', pathMute:false, tab:'voice', menu:true};
 const S = Object.assign({}, DEF);
 try { Object.assign(S, JSON.parse(localStorage.getItem('sunspot-xr-settings') || '{}')); } catch (e) {}
 if (S.modeVer === 2) { S.lock = true; S.modeVer = 3; }
@@ -133,28 +133,55 @@ function echoTime() { return S.echoSync === 'free' ? S.echoMs / 1000 : 60 / S.bp
 function unlock() { initAudio(); if (ctx.state !== 'running') ctx.resume(); }
 
 /* ================= sample + analysis (same ears as Sunspot) ================= */
-let sample = null, sampleBuf = null, dots = [], reTimer = 0;
-function setSample(data, sr, save, autoKey) {
+let sample = null, dots = [], reTimer = 0;
+const takes = [], TAKECOL = ['#FF3B30', '#0A84FF', '#FFCC00', '#34C759', '#FF2D55', '#AF52DE', '#FF9500', '#30D5E8'];
+let takeSeq = 0;
+const takeDur = tk => tk.data.length / tk.sr;
+const totalDur = () => takes.filter(t => t.on).reduce((a, t) => a + takeDur(t), 0);
+function analyzeTake(tk) { tk.raw = analyze(tk.data, tk.sr); tk.raw.forEach(d => { d.take = tk; d.buf = tk.buf; d.sr = tk.sr; }); }
+// add a recording as a new take (or replace them all), then re-sort the whole cloud
+function addTake(data, sr, o = {}) {
   initAudio();
   let pk = 0; for (let i = 0; i < data.length; i++) { const a = Math.abs(data[i]); if (a > pk) pk = a; }
   if (pk > 1e-4) { const k = .92 / pk; for (let i = 0; i < data.length; i++) data[i] *= k; }
+  if (o.replace || (S.takeMode === 'replace' && !o.keep)) { for (const t of takes) idbDelTake(t.id); takes.length = 0; }
+  else for (let i = takes.length - 1; i >= 0; i--) if (takes[i].demo && !o.demo) takes.splice(i, 1);   // a real take replaces the demo
+  const buf = ctx.createBuffer(1, data.length, sr);
+  if (buf.copyToChannel) buf.copyToChannel(data, 0); else buf.getChannelData(0).set(data);
+  const id = o.id || (o.demo ? 0 : ++takeSeq); takeSeq = Math.max(takeSeq, id);
+  const used = new Set(takes.map(t => t.col));
+  const tk = {id, name: o.name || (o.demo ? 'Demo voice' : 'Take ' + id), data, sr, buf, on: o.on !== false, demo: !!o.demo, col: o.col || TAKECOL.find(c => !used.has(c)) || TAKECOL[id % TAKECOL.length]};
+  takes.push(tk);
+  while (takes.length > 8) { const old = takes.shift(); idbDelTake(old.id); }
   sample = {data, sr};
-  sampleBuf = ctx.createBuffer(1, data.length, sr);
-  if (sampleBuf.copyToChannel) sampleBuf.copyToChannel(data, 0); else sampleBuf.getChannelData(0).set(data);
-  runAnalysis(autoKey !== false);
-  if (save) idbPut({data, sr});
+  analyzeTake(tk);
+  rebuildCloud(o.autoKey !== false && takes.length === 1);
+  if (o.save !== false && !o.demo) { idbPutTake(tk); saveTakeList(); }
+  return tk;
 }
-function runAnalysis(autoKey) {
-  if (!sample) return;
-  dots = analyze(sample.data, sample.sr);
+function setSample(data, sr, save, autoKey) { return addTake(data, sr, {save, autoKey}); }
+function rebuildCloud(autoKey) {
+  const on = takes.filter(t => t.on), per = Math.max(40, Math.floor(600 / Math.max(1, on.length)));   // keep the whole cloud playable on the Quest
+  dots = [];
+  for (const tk of on) { let ds = tk.raw; if (ds.length > per) ds = [...ds].sort((a, b) => b.rms - a.rms).slice(0, per).sort((a, b) => a.start - b.start); dots.push(...ds); }
+  dots.forEach((d, i) => { d.id = i; });
+  trails.length = 0;
   layoutDots();
   if (autoKey === true && dots.some(d => d.pitched)) findKey(true);
   assignNotes();
   place3D();
   paths.forEach(computeSeq);
   panelDirty = true;
+}
+function runAnalysis(autoKey) {
+  if (!takes.length) return;
+  for (const tk of takes) analyzeTake(tk);
+  rebuildCloud(autoKey);
   if (!dots.length) toast("Didn't hear much. Try again closer to the mic.", true);
 }
+function setTakeOn(tk, on) { tk.on = on; rebuildCloud(false); saveTakeList(); }
+function deleteTake(tk) { const i = takes.indexOf(tk); if (i < 0) return; pushUndo({t: 'takeDel', tk, i}); takes.splice(i, 1); idbDelTake(tk.id); rebuildCloud(false); saveTakeList(); }
+function clearTakes() { if (!takes.length) return; pushUndo({t: 'multi', ops: takes.map((tk, i) => ({t: 'takeDel', tk, i}))}); for (const t of takes) idbDelTake(t.id); takes.length = 0; dots = []; rebuildCloud(false); saveTakeList(); }
 function analyze(x, sr) {
   const hop = Math.max(64, Math.round(sr * .005)), win = hop * 4;
   const nF = Math.max(0, Math.floor((x.length - win) / hop));
@@ -284,7 +311,8 @@ function* tsneGen(X) {   // small exact t-SNE into 3D, run a slice per frame: si
   const Y = pca3(X); let sd = 0; for (const y of Y) sd += y[0] * y[0]; sd = Math.sqrt(sd / n) || 1;
   for (const y of Y) for (let k = 0; k < 3; k++) y[k] = y[k] / sd * 1e-2;
   const G = Y.map(() => [0, 0, 0]), gains = Y.map(() => [1, 1, 1]), vel = Y.map(() => [0, 0, 0]), Q = new Float64Array(n * n), lr = Math.max(40, n / 4);
-  for (let it = 0; it < 450; it++) {
+  const ITER = n > 300 ? 280 : 450;
+  for (let it = 0; it < ITER; it++) {
     const ex = it < 100 ? 4 : 1, mom = it < 120 ? .5 : .8; let qs = 0;
     for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { const a = Y[i], b = Y[j]; const q = 1 / (1 + (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2); Q[i * n + j] = Q[j * n + i] = q; qs += 2 * q; }
     for (let i = 0; i < n; i++) { const g = G[i]; g[0] = g[1] = g[2] = 0;
@@ -348,11 +376,12 @@ function runSimJob() {
 }
 function layoutDots() {
   const n = dots.length; if (!n) return;
-  const pm = dots.map(d => d.pitched ? d.midi : clamp(ftom(Math.max(60, d.zcr * sample.sr / 2)) - 24, 40, 90));
+  const pm = dots.map(d => d.pitched ? d.midi : clamp(ftom(Math.max(60, d.zcr * (d.sr || 48000) / 2)) - 24, 40, 90));
+  const offs = new Map(); let acc = 0; for (const t of takes) if (t.on) { offs.set(t, acc); acc += takeDur(t); }
   const lo = Math.min(...pm), hi = Math.max(...pm);
   const order = pm.map((v, i) => i).sort((a, b) => pm[a] - pm[b]);
   const rank = new Array(n); order.forEach((i, r) => rank[i] = n > 1 ? r / (n - 1) : .5);
-  dots.forEach((d, i) => { d.pm = pm[i]; d.u = d.start / Math.max(.1, sample.data.length / sample.sr); const lin = hi > lo ? (pm[i] - lo) / (hi - lo) : .5; d.v = .45 * lin + .55 * rank[i]; });
+  dots.forEach((d, i) => { d.pm = pm[i]; d.u = ((offs.get(d.take) || 0) + d.start) / Math.max(.1, acc); const lin = hi > lo ? (pm[i] - lo) / (hi - lo) : .5; d.v = .45 * lin + .55 * rank[i]; });
 }
 function scaleNotes(lo, hi) { const sc = SCALES[S.scale] || SCALES.minPent, out = []; for (let m = lo; m <= hi; m++) if (sc.includes(((m - S.key) % 12 + 12) % 12)) out.push(m); return out; }
 function nearestScale(m) { let best = Math.round(m), bd = 1e9; for (const n of scaleNotes(Math.floor(m) - 12, Math.ceil(m) + 12)) { const dd = Math.abs(n - m); if (dd < bd) { bd = dd; best = n; } } return best; }
@@ -379,7 +408,7 @@ function findKey(quiet) {
 /* ================= playing a chop ================= */
 // one voice = one or more chops (parts) through the same tone + synth chain
 function voice(t, stepDur, pan, parts, fr, tone) {
-  if (!sampleBuf) return;
+  if (!parts.length || !parts[0].d.buf) return;
   const out = ctx.createStereoPanner ? ctx.createStereoPanner() : ctx.createGain();
   if (out.pan) out.pan.value = clamp(pan || 0, -.85, .85);
   out.connect(voiceBus);
@@ -390,7 +419,8 @@ function voice(t, stepDur, pan, parts, fr, tone) {
     const len = S.gate >= .97 ? full : Math.min(full, Math.max(.018, .018 + S.gate / .97 * stepDur * 2.2));
     maxLen = Math.max(maxLen, len);
     const vl = vlAll * d.gn * pt.gain; if (vl < .01) continue;
-    const src = ctx.createBufferSource(); src.buffer = sampleBuf; src.playbackRate.value = rate;
+    if (!d.buf) continue;
+    const src = ctx.createBufferSource(); src.buffer = d.buf; src.playbackRate.value = rate;
     const env = ctx.createGain(), g = env.gain, a = pt.soft ? Math.min(.04, len * .3) : .004;
     g.setValueAtTime(0, t); g.linearRampToValueAtTime(vl, t + a);
     g.setValueAtTime(vl, t + Math.max(a + .002, len - (pt.soft ? Math.min(.05, len * .35) : .014))); g.linearRampToValueAtTime(0, t + len);
@@ -521,7 +551,7 @@ function stopRec() {
   let o = 0; for (const c of r.chunks) { if (o >= max) break; data.set(c.subarray(0, Math.min(c.length, max - o)), o); o += c.length; }
   if (max < ctx.sampleRate * .3) { toast('Too short. Hold the button a little longer.', true); return; }
   toast('Chopping…');
-  setTimeout(() => { setSample(data, ctx.sampleRate, true); if (dots.length) toast(`${dots.length} suns. Reach in and hold the trigger.`); }, 40);
+  setTimeout(() => { const tk = addTake(data, ctx.sampleRate); toast(`${tk.name}: ${tk.raw.length} new suns. The cloud is re-sorting.`); }, 40);
 }
 const recSec = () => rec && ctx ? rec.count / ctx.sampleRate : 0;
 
@@ -548,7 +578,7 @@ function demoVoice(quiet) {
     }
     for (let i = 0; i < sr * .025; i++) out.push(0);
   }
-  setSample(Float32Array.from(out), sr, !quiet);
+  addTake(Float32Array.from(out), sr, {demo: true, save: false});
   if (!quiet) toast(`Demo voice: ${dots.length} suns.`);
 }
 async function loadFile(f) {
@@ -557,12 +587,26 @@ async function loadFile(f) {
     const b = await ctx.decodeAudioData(await f.arrayBuffer());
     const n = Math.min(b.length, MAXREC * b.sampleRate), data = new Float32Array(n);
     for (let c = 0; c < b.numberOfChannels; c++) { const ch = b.getChannelData(c); for (let i = 0; i < n; i++) data[i] += ch[i] / b.numberOfChannels; }
-    setSample(data, b.sampleRate, true);
+    addTake(data, b.sampleRate, {name: f.name.replace(/\.[^.]+$/, '').slice(0, 18)});
     toast(`${dots.length} suns from ${f.name}` + (b.length > n ? ' (first 2 minutes)' : ''));
   } catch (e) { toast("Couldn't read that file.", true); }
 }
 function idb() { return new Promise((res, rej) => { const r = indexedDB.open('sunspot-xr', 1); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
-async function idbPut(v) { try { const db = await idb(); db.transaction('s', 'readwrite').objectStore('s').put(v, 'sample'); } catch (e) {} }
+async function idbPut(v, key = 'sample') { try { const db = await idb(); db.transaction('s', 'readwrite').objectStore('s').put(v, key); } catch (e) {} }
+async function idbGetKey(key) { try { const db = await idb(); return await new Promise(res => { const q = db.transaction('s').objectStore('s').get(key); q.onsuccess = () => res(q.result); q.onerror = () => res(null); }); } catch (e) { return null; } }
+async function idbDelTake(id) { try { const db = await idb(); db.transaction('s', 'readwrite').objectStore('s').delete('take:' + id); } catch (e) {} }
+function idbPutTake(tk) { const pcm = new Int16Array(tk.data.length); for (let i = 0; i < pcm.length; i++) pcm[i] = Math.max(-1, Math.min(1, tk.data[i])) * 32767; idbPut({sr: tk.sr, pcm}, 'take:' + tk.id); }
+function saveTakeList() { idbPut(takes.filter(t => !t.demo).map(t => ({id: t.id, name: t.name, on: t.on, col: t.col})), 'takes'); }
+async function loadTakes() {
+  const list = await idbGetKey('takes');
+  if (list && list.length) { for (const m of list) { const r = await idbGetKey('take:' + m.id); if (!r || !r.pcm) continue;
+      const f = new Float32Array(r.pcm.length); for (let i = 0; i < f.length; i++) f[i] = r.pcm[i] / 32767;
+      addTake(f, r.sr, {id: m.id, name: m.name, on: m.on, col: m.col, save: false, keep: true, autoKey: false}); }
+    return takes.length > 0; }
+  const old = await idbGetKey('sample');   // older single-take saves become Take 1
+  if (old && old.data && old.data.length) { addTake(old.data, old.sr, {keep: true}); return true; }
+  return false;
+}
 async function idbGet() { try { const db = await idb(); return await new Promise(res => { const q = db.transaction('s').objectStore('s').get('sample'); q.onsuccess = () => res(q.result); q.onerror = () => res(null); }); } catch (e) { return null; } }
 
 /* ================= three.js scene ================= */
@@ -634,9 +678,11 @@ const PALV = ['#7A00FF', '#FF1F9E', '#E10032', '#FF5A00', '#FFB300'].map(c => ne
 const RINGC = new THREE.Color(COL.c), WHITE = new THREE.Color('#fff');
 let sunIM = null, ringIM = null, glowPts = null, timeRing = null;
 function heightCol(v) { const x = clamp(v, 0, 1) * (PALV.length - 1), i = Math.min(PALV.length - 2, Math.floor(x)); return PALV[i].clone().lerp(PALV[i + 1], x - i); }
+function sunColor(d) { if (S.sunColor === 'take' && d.take) { const c = new THREE.Color(d.take.col); return d.pitched ? c : c.lerp(WHITE, .45); } return d.pitched ? heightCol(d.v) : RINGC.clone(); }
+function recolor() { dots.forEach(d => d.col = sunColor(d)); rebuildDotMeshes(); }
 function place3D() {
   if (typeof NET !== 'undefined') NET.dotsVer++;
-  const dur = sample ? sample.data.length / sample.sr : 10;
+  const dur = totalDur() || 10;
   let pts;
   if (S.layout === 'grid') {   // like the phone app: left→right = time, up = pitch, depth = brightness
     const cs = dots.map(d => d.spec.centroid), cl = Math.min(...cs), ch = Math.max(...cs);
@@ -645,7 +691,7 @@ function place3D() {
   dots.forEach((d, i) => {
     d.tp = pts[i];
     if (!d.lp) d.lp = BOX_C.clone().add(new V3(Math.sin(i * 12.9) * .02, Math.cos(i * 7.3) * .02, Math.sin(i * 3.1) * .02));
-    d.col = d.pitched ? heightCol(d.v) : RINGC.clone();
+    d.col = sunColor(d);
     d.q = new THREE.Quaternion();
   });
   rebuildDotMeshes(); buildTimeRing(dur); updateCloudBox();
@@ -679,7 +725,7 @@ function textSprite(text, col, h, bg) {
 function buildTimeRing(dur) {
   if (timeRing) { timeRing.traverse(o => { if (o.geometry) o.geometry.dispose(); if (o.material) { if (o.material.map) o.material.map.dispose(); o.material.dispose(); } }); timeRing.removeFromParent(); }
   timeRing = new THREE.Group(); cloud.add(timeRing);
-  if (!sample || S.layout !== 'grid') return;
+  if (!takes.length || S.layout !== 'grid') return;
   const y = .9, at = u => new V3((u - .5) * .9, y, -.55);
   timeRing.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([at(0), at(1)]), new THREE.LineBasicMaterial({color: COL.o, transparent: true, opacity: .7})));
   const stepS = dur > 20 ? 10 : dur > 6 ? 2 : 1, tk = [];
@@ -922,6 +968,7 @@ function undoOp(op) {
   else if (op.t === 'del') { const np = newPath(op.pts.map(v => v.clone()), op.col); np.vol = op.vol != null ? op.vol : .8; np.T = op.T || 0; np.tmap = op.tmap || null; }
   else if (op.t === 'edit') { if (paths.includes(op.p)) { op.p.pts = op.pts.map(v => v.clone()); buildPath(op.p); } }
   else if (op.t === 'multi') [...op.ops].reverse().forEach(undoOp);
+  else if (op.t === 'takeDel') { takes.splice(Math.min(op.i, takes.length), 0, op.tk); if (!op.tk.demo) idbPutTake(op.tk); rebuildCloud(false); saveTakeList(); }
   else if (op.t === 'sphAdd') removeSphere(op.s);
   else if (op.t === 'sphDel') addSphere(op.pos.clone(), op.r);
   else if (op.t === 'sphEdit') { if (spheres.includes(op.s)) { op.s.pos.copy(op.pos); op.s.r = op.r; } }
@@ -1139,8 +1186,8 @@ function drawPanel() {
   const fl = panelFloating && renderer.xr.isPresenting, hy = wide ? 36 : 48;
   txt(tab[1].toUpperCase(), CX0, hy, wide ? 30 : 36, GL.ink, 'left', '600', 4);
   g.fillStyle = tab[2]; g.fillRect(CX0, hy + 20, 34, 3);
-  const dur = sample ? (sample.data.length / sample.sr) : 0;
-  if (wide) txt(dots.length ? `${dots.length} SUNS · ${dur.toFixed(1)}S` : 'NO TAKE YET', CX0 + CW - (fl ? 64 : 0), hy, 17, GL.sub, 'right', '600', 2);
+  const dur = totalDur();
+  if (wide) txt(dots.length ? `${dots.length} SUNS · ${takes.filter(t => t.on).length} TAKE${takes.filter(t => t.on).length === 1 ? '' : 'S'}` : 'NO TAKE YET', CX0 + CW - (fl ? 64 : 0), hy, 17, GL.sub, 'right', '600', 2);
   { // master transport: pause / play · tempo − value + · tap
     const th = 44, ty = hy - 22; let tx = CX0 + (wide ? 250 : 200);
     button(tx, ty, 104, th, paused ? '▶ Play' : '❚❚ Pause', paused, () => setPaused(!paused), 16, AP.green); tx += 112;
@@ -1177,6 +1224,17 @@ function drawPanel() {
       button(X0, y, bw, 54, 'Demo voice', false, () => { unlock(); demoVoice(); }, 19);
       button(X0 + bw + 10, y, bw, 54, 'Reset place', false, () => { cloud.position.set(0, 0, 0); cloud.quaternion.identity(); cloud.scale.setScalar(1); toast('Suns back in front of you'); }, 19);
       y += 80;
+      y = seg(y, 'Each new recording', 'takeMode', [['add', 'Adds a take'], ['replace', 'Replaces them all']], AP.red, 16);
+      if (takes.length) { y = need(y, 24 + 52); label('Takes', y); y += 24;
+        takes.forEach(tk => { y = need(y, 56); const cy = y;
+          frame(X0, cy, WC, 48, false, false, null, 12); g.beginPath(); g.arc(X0 + 22, cy + 24, 8, 0, 7); g.fillStyle = tk.col; g.fill();
+          txt(`${tk.name}  ·  ${takeDur(tk).toFixed(0)}s`, X0 + 40, cy + 25, 18, tk.on ? GL.ink : GL.sub, 'left', '400');
+          button(X0 + WC - 140, cy + 6, 82, 36, tk.on ? 'On' : 'Off', tk.on, () => setTakeOn(tk, !tk.on), 15, tk.col);
+          const bx = X0 + WC - 46; frame(bx, cy + 6, 36, 36, false, isHover(bx, cy + 6, 36, 36), null, 10);
+          g.strokeStyle = AP.red; g.lineWidth = 2.5; g.beginPath(); g.moveTo(bx + 11, cy + 17); g.lineTo(bx + 25, cy + 31); g.moveTo(bx + 25, cy + 17); g.lineTo(bx + 11, cy + 31); g.stroke();
+          hits.push({x: bx, y: cy + 6, w: 36, h: 36, fn: () => deleteTake(tk), key: 'tkdel' + tk.id});
+          y += 56; });
+        y = seg(y + 4, 'Colour the suns', 'sunColor', [['pitch', 'By pitch'], ['take', 'By take']], AP.red, 16); }
       y = slider(y, 'Chop sensitivity', 'sens', 0, 1, pct, 'fewer chops', 'more chops');
       y = slider(y, 'Longest chop', 'maxLen', .08, .6, v => Math.round(v * 1000) + ' ms', 'short', 'long');
       y = seg(y, 'Arrange the suns', 'layout', [['pitch', 'Pitch up'], ['sound', 'By sound'], ['grid', 'Time · pitch']], AP.red, 18);
@@ -1254,7 +1312,7 @@ function drawPanel() {
         y = by + 54; txt(`height ${CAL.dy >= 0 ? '+' : ''}${Math.round(CAL.dy * 100)} cm · turn ${Math.round(CAL.yaw * 180 / Math.PI)}°`, X0, y + 8, 16, GL.sub, 'left', '500'); y += 30; }
       if (NET.on) {
         y = need(y, 70); button(X0, y, Math.min(WC, 300), 52, 'Send my voice to the others', false, () => netShareVoice(), 16, null, !sample); y += 68;
-        for (const [id, v] of NET.voices) { y = need(y, 64); const r = NET.remotes.get(id); button(X0, y, Math.min(WC, 300), 50, 'Use the voice they sent', false, () => useVoice(id), 16, r ? '#' + r.col.getHexString() : null); y += 62; }
+        for (const [id, v] of NET.voices) { y = need(y, 64); const r = NET.remotes.get(id); button(X0, y, Math.min(WC, 300), 50, 'Add the voice they sent', false, () => useVoice(id), 16, r ? '#' + r.col.getHexString() : null); y += 62; }
         for (const [id, v] of NET.inVoice) { y = need(y, 30); txt(`Receiving a voice… ${Math.round(v.got / v.n * 100)}%`, X0, y + 12, 17, GL.sub, 'left', '500'); y += 30; }
         y = seg(y, 'Show the others\u2019 suns', 'jamShow', [[true, 'Show'], [false, 'Hide']], AP.indigo);
         y = seg(y, 'Tempo + play/pause', 'jamTempo', [[true, 'Shared'], [false, 'My own']], AP.indigo, 16);
@@ -1314,6 +1372,7 @@ function onSet(k) {
   if (k === 'reach' || k === 'blend') paths.forEach(computeSeq);
   if (k === 'labels') hands.forEach(h => h.hints && (h.hints.grp.visible = S.labels));
   if (k === 'menuShape') rebuildPanel();
+  if (k === 'sunColor') recolor();
   if (k === 'jamShow') NET.showOthers = S.jamShow;
   if (k === 'jamTempo') { NET.followTempo = S.jamTempo; if (S.jamTempo) { shareTempo(); netSend({t: 'transport', paused}); } }
   if (k === 'jamHear' || k === 'jamVol') applyJamAudio();
@@ -1982,10 +2041,10 @@ function netMsg(m) {
       if (pts.length > 1) r.objs.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(new THREE.CatmullRomCurve3(pts, false, 'centripetal').getPoints(80)), new THREE.LineBasicMaterial({color: pth.c, transparent: true, opacity: .7}))); }
   } else if (m.t === 'vstart') { NET.inVoice.set(m.id, {sr: m.sr, n: m.n, data: new Int16Array(m.n), got: 0}); panelDirty = true; }
   else if (m.t === 'vchunk') { const v = NET.inVoice.get(m.id); if (!v) return; const a = new Int16Array(m.d instanceof ArrayBuffer ? m.d : (m.d.buffer || m.d)); v.data.set(a.subarray(0, Math.min(a.length, v.n - m.o)), m.o); v.got += a.length;
-    if (v.got >= v.n) { NET.inVoice.delete(m.id); NET.voices.set(m.id, v); panelDirty = true; toast('A voice arrived. Use it from the Jam tab.', true); } }
+    if (v.got >= v.n) { NET.inVoice.delete(m.id); NET.voices.set(m.id, v); panelDirty = true; toast('A voice arrived. Add it from the Jam tab.', true); } }
 }
 function netShareVoice() {
-  if (!NET.on || !sample) return;
+  const tk = [...takes].reverse().find(t => t.on); if (!NET.on || !tk) return; const sample = tk;
   const sr = 22050, ratio = sample.sr / sr, n = Math.floor(sample.data.length / ratio), out = new Int16Array(n);
   for (let i = 0; i < n; i++) out[i] = clamp(sample.data[Math.floor(i * ratio)], -1, 1) * 32767;
   netSend({t: 'vstart', sr, n}); const CH = 16384; let o = 0;
@@ -1994,7 +2053,7 @@ function netShareVoice() {
     toast('Your voice was sent', true); };
   pump();
 }
-function useVoice(id) { const v = NET.voices.get(id); if (!v) return; const f = new Float32Array(v.n); for (let i = 0; i < v.n; i++) f[i] = v.data[i] / 32767; setSample(f, v.sr, true); toast('Playing with their voice now', true); }
+function useVoice(id) { const v = NET.voices.get(id); if (!v) return; const f = new Float32Array(v.n); for (let i = 0; i < v.n; i++) f[i] = v.data[i] / 32767; addTake(f, v.sr, {name: 'From the jam', keep: true}); toast('Their voice is now a take in your cloud', true); }
 const _p = new V3(), _q2 = new THREE.Quaternion(), _s = new V3();
 function toShared(w) { return w.clone().applyMatrix4(CAL.Minv); }
 const r3 = v => [+v.x.toFixed(3), +v.y.toFixed(3), +v.z.toFixed(3)];
@@ -2138,14 +2197,14 @@ const off = (el, t) => { el.textContent = t; el.disabled = true; el.style.opacit
   else if (!ar && !vr) { off(vrBtn, 'No headset here'); $('#vrOnly').style.display = 'none'; }
   else if (!vr) $('#vrOnly').style.display = 'none';
 })();
-window.__sx = {calNudge, NET, CAL, netMsg, calStart, calPoint, remote, tapTempo, setPaused, get paused() { return paused; }, trails, mic, camera, onSet, spheres, undo, bringHere, updateTHand: H => updateTHand(H), updateFT: () => updateFingersTogether(), fAll, tHands, panelMesh, updateFloatingMenu: () => updateFloatingMenu(), get panelFloating() { return panelFloating; }, setPF: v => { panelFloating = v; }, setSample, blendOf, playBlend, tick, flashes, S, dots: () => dots, paths, hands, desk, cloud, newPath, finishStroke, computeSeq, demoVoice, drawPanel, pDown, players: allPlayers, get ctx() { return ctx; }, get voiceBus() { return voiceBus; }};
+window.__sx = {takes, addTake, setTakeOn, deleteTake, calNudge, NET, CAL, netMsg, calStart, calPoint, remote, tapTempo, setPaused, get paused() { return paused; }, trails, mic, camera, onSet, spheres, undo, bringHere, updateTHand: H => updateTHand(H), updateFT: () => updateFingersTogether(), fAll, tHands, panelMesh, updateFloatingMenu: () => updateFloatingMenu(), get panelFloating() { return panelFloating; }, setPF: v => { panelFloating = v; }, setSample, blendOf, playBlend, tick, flashes, S, dots: () => dots, paths, hands, desk, cloud, newPath, finishStroke, computeSeq, demoVoice, drawPanel, pDown, players: allPlayers, get ctx() { return ctx; }, get voiceBus() { return voiceBus; }};
 (async () => {
   try { await Promise.all([document.fonts.load(`34px Bungee`), document.fonts.load(`500 24px "Space Grotesk"`), document.fonts.load(`600 24px "Space Grotesk"`)]); } catch (e) {}
   hands.forEach(writeHints); panelDirty = true;
-  const v = await idbGet();
-  if (v && v.data && v.data.length) setSample(v.data, v.sr, false, false); else demoVoice(true);
+  const had = await loadTakes();
+  if (!had) demoVoice(true);
   loadPaths();
-  if (!v) toast('Demo voice loaded. Record your own with REC (or hold B in VR).');
+  if (!had) toast('Demo voice loaded. Record your own with REC (or hold B in VR).');
 })();
 </script>
 </body>
