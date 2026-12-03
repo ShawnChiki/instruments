@@ -2,6 +2,19 @@
 
 Phone-first web instruments. Open them on an iPhone from GitHub Pages: https://shawnchiki.github.io/instruments/
 
+## Track Meet (`track-meet/`)
+
+A song workshop shared with Claude. Claude writes songs as MIDI-style tracks; this app plays them with its own synths and lets you edit them like a small Ableton. Works on phones (sideways is best) and computers.
+
+1. **Ask Claude for a song** in chat: tempo, time signature, style, mood, length, instruments. It's added to `track-meet/songs/` and shows up in **Files → Songs from Claude**.
+2. **Arrangement (top):** one lane per track, each with a big number (T1, T2…) and bar numbers along the top, so a screenshot with a circle on "T3, bars 9–12" is exact. Tap a track to see its notes. Drag across bars to select them; drag on the bar numbers to loop; tap the coloured section strip to jump. M / S mute and solo. Pinch or − + Fit to zoom.
+3. **Notes (bottom):** a piano roll. Tap an empty spot to add a note, drag a note to move it, drag its right end to stretch it, double-tap to delete. Dup, Del, Grid and a loudness slider for selected notes. Drums show as named rows (Kick, Snare, Ride…).
+4. **Copy for Claude** (under the arrangement, in Export, or the right-click dial) copies the song, the selected bars/notes and, if you edited anything, your whole song file, ready to paste into the chat.
+5. **Left rail tabs:** Song (title, tempo, time signature, key, swing, length, sections, the prompt and version history), Tracks (sound, volume, left/right, reverb, add / reorder / delete), Files (songs from Claude, your saves, lock, open .json or .mid), Export (.mid for Ableton, .wav for the Movie Magic jukebox, the song file) and About.
+6. **On a computer:** Space plays, Ctrl+Z / Ctrl+Y undo and redo, Delete removes notes, Ctrl+D duplicates, arrow keys nudge notes, drag empty space to box-select, Ctrl+scroll zooms. Right-click for the quick dial.
+
+The song format is described in `track-meet/songs/README.md`. The current song is kept on the device between visits.
+
 ## Ball Pit (`ball-pit/`, formerly Sunspot)
 
 A voice-chop arpeggiator made for DAFA NATION. Each chop is a glossy ball coloured by its note, on a playground rubber floor. The old black sun look is still in the Space tab. The old `sunspot/` link redirects here.

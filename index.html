@@ -3,7 +3,11 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Instruments · Shawn Chiki</title>
 <!-- NO-ZOOM GUARD: keep this in every instrument (see CLAUDE.md) -->
-<style>button,a,[role=button]{touch-action:manipulation}*{-webkit-touch-callout:none}html{-webkit-text-size-adjust:100%;text-size-adjust:100%}</style>
+<style>button,a,[role=button]{touch-action:manipulation}*{-webkit-touch-callout:none}html{-webkit-text-size-adjust:100%;text-size-adjust:100%}.rollicon{width:56px;height:56px;flex:none;border-radius:12px;background:#121317;box-shadow:0 0 0 3px #FF8A00;position:relative;overflow:hidden}
+.rollicon i{position:absolute;height:7px;border-radius:3px}
+a.card.tm{border-color:#FF8A00;background:radial-gradient(circle at 40px 50%,#3a1a00,#000 62%)}
+a.card.tm b{color:#FFD400}
+</style>
 <script>
 (()=>{
   const stop=e=>e.preventDefault(), o={passive:false};
@@ -49,6 +53,7 @@ a.card.jp b{color:#FFD400}
 </style></head><body>
 <h1>Instruments</h1>
 <p>Phone instruments by Shawn Chiki</p>
+<a class="card tm" href="track-meet/"><div class="rollicon"><i style="left:6px;top:8px;width:18px;background:#FF2E3E"></i><i style="left:20px;top:19px;width:26px;background:#FFD400"></i><i style="left:8px;top:30px;width:12px;background:#2F6BFF"></i><i style="left:28px;top:30px;width:20px;background:#2F6BFF"></i><i style="left:14px;top:41px;width:30px;background:#16C60C"></i></div><div><b>Track Meet</b><span>A song workshop with Claude. Claude writes a song from your prompt (tempo, time signature, style) as MIDI tracks; play it, edit the notes in a piano roll like Ableton, then screenshot and circle bits to ask for changes. Exports .mid for Ableton and .wav for the Movie Magic jukebox.</span></div></a>
 <a class="card pit" href="ball-pit/"><div class="balls"><i style="left:6px;top:30px;background:#FF2E3E"></i><i style="left:22px;top:32px;background:#FFE100"></i><i style="left:38px;top:30px;background:#16C60C"></i><i style="left:14px;top:16px;background:#00B4FF"></i><i style="left:30px;top:16px;background:#FF3DA5"></i><i style="left:22px;top:2px;background:#FF6A00"></i></div><div><b>Ball Pit</b><span>Record up to 30 seconds of voice or upload your own. It gets chopped into colourful balls, one colour per note, that you arpeggiate, tune to a key, bend with an effects pad and double with a synth. Made for DAFA NATION. (Formerly Sunspot.)</span></div></a>
 <a class="card sub" href="substellar/"><div class="orb">★</div><div><b>Substellar</b><span>A phat mono synth in the style of the Sub Phatty: two morphing oscillators, sub, ladder filter, envelopes, LFO wobble, glide, echo and cosmic reverb. Psychedelic deep-space look.</span></div></a>
 <a class="card xr" href="sunspot-xr/"><div class="cloud"><i style="left:10px;top:28px;background:#7A00FF"></i><i style="left:22px;top:14px;background:#FF1F9E"></i><i style="left:34px;top:24px;background:#FF5A00"></i><i style="left:26px;top:36px;background:#30D5E8"></i><i style="left:40px;top:9px;background:#FFB300"></i></div><div><b>Sunspot XR</b><span>Sunspot for the Quest, played with your hands. Record a minute of voice; the chops float in front of you as a 3D cloud of suns sorted by sound. Pinch, open a sphere, count notes with your fingers, pluck strings, tap like drums, or draw paths that replay at the speed you drew them.</span></div></a>
