@@ -1,3 +1,7 @@
 [
- {"file": "seesaw-shuffle.json", "title": "Seesaw Shuffle", "version": 1, "bpm": 96, "timeSig": [4, 4], "key": "D dorian → E dorian"}
+ {"file": "double-dutch.json", "title": "Double Dutch", "version": 1, "bpm": 160, "timeSig": [11, 16], "key": "Bb minor → C minor", "style": "juke / footwork, electro"},
+ {"file": "hopscotch.json", "title": "Hopscotch", "version": 1, "bpm": 120, "timeSig": [7, 8], "key": "A major → B major", "style": "synth pop / noise pop"},
+ {"file": "slide-tax.json", "title": "Slide Tax", "version": 1, "bpm": 108, "timeSig": [17, 16], "key": "C minor / Eb major", "style": "jazzy funk synth pop"},
+ {"file": "monkey-bars-acid.json", "title": "Monkey Bars Acid", "version": 1, "bpm": 126, "timeSig": [15, 16], "key": "F minor → Ab minor", "style": "acid techno, jazz chords"},
+ {"file": "seesaw-shuffle.json", "title": "Seesaw Shuffle", "version": 1, "bpm": 96, "timeSig": [4, 4], "key": "D dorian → E dorian", "style": "wonky jazz shuffle"}
 ]
